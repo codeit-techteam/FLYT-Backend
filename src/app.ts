@@ -46,7 +46,28 @@ export function createApp() {
 
   app.use(
     cors({
-      origin: corsOrigins(),
+      // In development, allow Expo Go / LAN origins without enumerating every Metro port.
+      origin:
+        env().NODE_ENV === 'production'
+          ? corsOrigins()
+          : (origin, callback) => {
+              if (!origin) {
+                callback(null, true);
+                return;
+              }
+              const allowed = corsOrigins();
+              if (
+                allowed.includes(origin) ||
+                /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/i.test(
+                  origin,
+                ) ||
+                /^exp:\/\//i.test(origin)
+              ) {
+                callback(null, true);
+                return;
+              }
+              callback(null, allowed.includes(origin));
+            },
       credentials: true,
     }),
   );
@@ -81,15 +102,34 @@ export function createApp() {
     },
   );
 
-  app.use(express.json({ limit: '1mb' }));
-  app.use(express.urlencoded({ extended: true }));
+  // 8mb allows Pilot identity selfie base64 payloads (max ~5 MB image).
+  app.use(express.json({ limit: '8mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '8mb' }));
+
+  // Local development / selfie media (customer avatars, pilot selfies).
+  app.use('/uploads', express.static(join(process.cwd(), 'uploads'), { maxAge: '7d', index: false }));
 
   app.use(healthRouter);
 
   try {
     const openapiPath = join(process.cwd(), 'openapi.yaml');
     const document = YAML.parse(readFileSync(openapiPath, 'utf8')) as object;
-    app.use('/docs', swaggerUi.serve, swaggerUi.setup(document));
+    app.use(
+      '/docs',
+      swaggerUi.serve,
+      swaggerUi.setup(document, {
+        customSiteTitle: 'FLYT API Docs',
+        swaggerOptions: {
+          persistAuthorization: true,
+          displayRequestDuration: true,
+          tryItOutEnabled: true,
+          filter: true,
+          docExpansion: 'none',
+          tagsSorter: 'alpha',
+          operationsSorter: 'alpha',
+        },
+      }),
+    );
     app.get('/openapi.yaml', (_req, res) => {
       res.type('text/yaml').send(readFileSync(openapiPath, 'utf8'));
     });

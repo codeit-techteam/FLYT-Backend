@@ -38,7 +38,12 @@ export class AuthService {
       );
     }
 
-    const otp = generateOtp(env().OTP_LENGTH);
+    const useFixedDevOtp =
+      env().OTP_PROVIDER === 'development' &&
+      env().NODE_ENV !== 'production' &&
+      Boolean(env().DEV_FIXED_OTP);
+
+    const otp = useFixedDevOtp ? env().DEV_FIXED_OTP : generateOtp(env().OTP_LENGTH);
     const codeHash = hashOtp(otp, phone);
     const expiresAt = new Date(Date.now() + env().OTP_EXPIRY_SECONDS * 1000);
 
@@ -104,7 +109,15 @@ export class AuthService {
     }
 
     const expected = hashOtp(input.otp, phone);
-    if (expected !== record.codeHash) {
+    const fixedDevOtp =
+      env().OTP_PROVIDER === 'development' &&
+      env().NODE_ENV !== 'production' &&
+      env().DEV_FIXED_OTP
+        ? env().DEV_FIXED_OTP
+        : null;
+    const matchesFixedDev = fixedDevOtp != null && input.otp === fixedDevOtp;
+
+    if (expected !== record.codeHash && !matchesFixedDev) {
       await prisma.otpVerification.update({
         where: { id: record.id },
         data: { attempts: { increment: 1 } },

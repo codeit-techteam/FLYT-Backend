@@ -13,4 +13,17 @@ export function getMapsProvider(): MapsProvider {
   return provider;
 }
 
-export type { MapsProvider, LatLng, RouteResult } from './types';
+/** Test helper — clears singleton between cases. */
+export function resetMapsProvider(): void {
+  provider = null;
+}
+
+export type {
+  MapsProvider,
+  LatLng,
+  RouteResult,
+  RouteMatrixElement,
+  PlaceSuggestion,
+  PlaceDetails,
+  GeocodeResult,
+} from './types';

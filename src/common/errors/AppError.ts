@@ -14,6 +14,8 @@ export type ErrorCode =
   | 'NO_PILOT_FOUND'
   | 'ELIGIBILITY_DENIED'
   | 'PAYMENT_FAILED'
+  | 'OUTSIDE_SERVICE_AREA'
+  | 'MAPS_UNAVAILABLE'
   | 'INTERNAL_ERROR';
 
 export class AppError extends Error {

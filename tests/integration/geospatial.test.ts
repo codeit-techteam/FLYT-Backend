@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadEnv } from '../../src/config/env';
 import { connectDatabase, disconnectDatabase, prisma } from '../../src/config/database';
 import { connectRedis, disconnectRedis } from '../../src/config/redis';
+import { getRedis } from '../../src/config/redis';
 import { locationsService } from '../../src/modules/locations/locations.service';
 
 describe('PostGIS nearby pilot search', () => {
@@ -32,6 +33,9 @@ describe('PostGIS nearby pilot search', () => {
       create: { pilotId: pilot.id, status: 'ONLINE', lastOnlineAt: new Date() },
       update: { status: 'ONLINE', lastOnlineAt: new Date() },
     });
+
+    // Drop the live Redis fix so a pilot last seen in another city is not rejected as a teleport.
+    await getRedis().del(`pilot:location:${pilot.id}`);
 
     // MG Road, Bengaluru
     await locationsService.updatePilotLocation({

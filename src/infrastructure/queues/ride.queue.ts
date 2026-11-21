@@ -42,3 +42,18 @@ export async function enqueueDispatchRetry(rideId: string, delaySeconds: number)
     },
   );
 }
+
+/** Repeatable sweeper for rides stuck in search without a Pilot. */
+export async function ensureRideSearchTimeoutJob(): Promise<void> {
+  const queue = getRideQueue();
+  await queue.add(
+    'search-timeout',
+    {},
+    {
+      repeat: { every: 30_000 },
+      jobId: 'ride-search-timeout',
+      removeOnComplete: true,
+      removeOnFail: 100,
+    },
+  );
+}

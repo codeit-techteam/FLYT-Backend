@@ -17,10 +17,13 @@ async function bootstrap(): Promise<void> {
   initSocketGateway(httpServer);
 
   const port = env().PORT;
-  httpServer.listen(port, () => {
+  // Bind all interfaces so physical devices on the LAN can reach the API
+  // (localhost-only would break Expo Go OTP / live calls on a phone).
+  httpServer.listen(port, '0.0.0.0', () => {
     logger.info(
       {
         port,
+        host: '0.0.0.0',
         env: env().NODE_ENV,
         docs: `${env().API_BASE_URL}/docs`,
       },

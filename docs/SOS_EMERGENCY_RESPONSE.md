@@ -1,0 +1,72 @@
+# FLYT SOS Emergency Response System
+
+Centralized emergency response shared by Customer app, Pilot app, and Admin console.
+
+**Help / Safety Assistance (She Mode operator voice) remains a separate product path.** SOS is for emergencies.
+
+## Architecture
+
+```
+Customer/Pilot SOS trigger
+        │
+        ▼
+┌───────────────────┐
+│  SosService       │  transactional incident + audit event
+│  (POST /sos/trigger)
+└─────────┬─────────┘
+          │ parallel (BullMQ, non-blocking)
+          ├──────────► notify-contacts (MSG91 SMS)
+          ├──────────► notify-admin (socket + FCM)
+          └──────────► search-responders (PostGIS + ranking)
+                              │
+                              ▼
+                     opted-in nearby Pilots
+                     accept / reject / timeout
+                              │
+                    first valid accept wins (atomic)
+                              │
+                              ▼
+                     Admin verifies → compensation → cooldown
+```
+
+## API surface
+
+| Area | Prefix |
+|------|--------|
+| User SOS | `/api/v1/sos` |
+| Legacy customer SOS | `/api/v1/safety/sos` → delegates |
+| Pilot responder | `/api/v1/pilot/sos-responder` |
+| Admin | `/api/v1/admin/sos` |
+
+## Socket rooms
+
+- `sos:incident:{incidentId}` — authorized subject, assigned responder, admin
+- `sos:customer:{userId}` / `sos:pilot:{pilotId}` / `sos:responder:{pilotId}`
+- `sos:admin` (+ existing `admin` / `admin:safety-operations`)
+
+## Matching
+
+Hard eligibility first (active, opted-in, fresh GPS, not on conflicting ride/SOS, not in paid cooldown), then score:
+
+`0.45·ETA + 0.25·Distance + 0.15·Availability + 0.15·Quality`
+
+Radii stages (configurable): 2 km → 5 km → 10 km. Offer batch size default 3; timeout ~18s.
+
+## Compensation
+
+Never paid on Accept. Requires verified arrival + assistance completion + Admin approval. Cooldown (default 60 min) starts after approval of compensated response.
+
+## Classification
+
+| Capability | Status |
+|------------|--------|
+| Incident create + audit timeline | Implemented |
+| Customer + Pilot independent SOS | Implemented |
+| Emergency contact CRUD + OTP verify | Implemented |
+| Contact SMS on SOS | Implemented (MSG91 when configured; otherwise development provider) |
+| Immediate Admin socket alert | Implemented |
+| Responder matching / dispatch | Implemented |
+| Compensation + cooldown | Implemented |
+| Live location + Socket rooms | Implemented |
+| Background GPS on devices | Pending physical device verification |
+| Automatic police/ambulance dispatch | Not claimed — Admin escalation + 112 only |

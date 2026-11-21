@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import { UserType, type Ride, type RideOffer } from '@prisma/client';
 import { z } from 'zod';
 import { authenticate, authorize } from '../../common/middleware/authenticate';
@@ -10,6 +10,8 @@ import { pilotsService } from './pilots.service';
 import { dispatchService } from '../dispatch/dispatch.service';
 import { tripsService } from '../trips/trips.service';
 import { bookingsService } from '../bookings/bookings.service';
+import { buildPilotEarnings, earningsPeriodStart } from './pilot-earnings';
+import { toMissedOfferTrip, toPilotTripHistory } from './pilot-trip-history';
 
 /**
  * Compatibility layer for FLYT-Pilot HTTP adapters (docs/DISPATCH_API.md, TRIP_LIFECYCLE_API.md).
@@ -22,6 +24,7 @@ const locationBody = z.object({
   recordedAt: z.string().optional(),
   heading: z.number().optional(),
   speedMps: z.number().optional(),
+  accuracyM: z.number().optional(),
 });
 
 function mapRideStatus(status: string): string {
@@ -51,30 +54,44 @@ function toOfferContract(
   ride?: Ride | null,
 ) {
   const r = ride ?? offer.ride;
+  const pickup = r
+    ? {
+        latitude: Number(r.pickupLat),
+        longitude: Number(r.pickupLng),
+        address: r.pickupAddress,
+        label: r.pickupAddress ?? 'Pickup',
+      }
+    : undefined;
+  const drop = r
+    ? {
+        latitude: Number(r.dropLat),
+        longitude: Number(r.dropLng),
+        address: r.dropAddress,
+        label: r.dropAddress ?? 'Drop',
+      }
+    : undefined;
+  const estimatedFare = r ? Number(r.estimatedFare) : undefined;
+  const distanceM = offer.distanceM ? Number(offer.distanceM) : undefined;
+  const etaSeconds = offer.etaSeconds ?? undefined;
+
   return {
     offerId: offer.id,
     rideId: offer.rideId,
     status: mapRideStatus(r?.status ?? 'OFFERED'),
     expiresAt: offer.expiresAt.toISOString(),
-    estimatedFare: r ? Number(r.estimatedFare) : undefined,
+    estimatedFare,
+    // Pilot app contract aliases
+    estimatedFareINR: estimatedFare,
     currency: r?.currency ?? 'INR',
     mode: r?.mode ?? 'STANDARD',
-    pickup: r
-      ? {
-          latitude: Number(r.pickupLat),
-          longitude: Number(r.pickupLng),
-          address: r.pickupAddress,
-        }
-      : undefined,
-    drop: r
-      ? {
-          latitude: Number(r.dropLat),
-          longitude: Number(r.dropLng),
-          address: r.dropAddress,
-        }
-      : undefined,
-    etaSeconds: offer.etaSeconds,
-    distanceM: offer.distanceM ? Number(offer.distanceM) : undefined,
+    dispatchMode: String(r?.mode ?? 'STANDARD').toLowerCase(),
+    pickup,
+    drop,
+    dropoff: drop,
+    etaSeconds,
+    distanceM,
+    pickupEtaMin: etaSeconds != null ? Math.max(1, Math.round(etaSeconds / 60)) : undefined,
+    pickupDistanceKm: distanceM != null ? distanceM / 1000 : undefined,
     score: offer.score ? Number(offer.score) : undefined,
   };
 }
@@ -93,25 +110,38 @@ async function loadRideContract(rideId: string, pilotId: string) {
     throw AppError.forbidden('Ride not assigned to this pilot');
   }
 
+  const pickup = {
+    latitude: Number(ride.pickupLat),
+    longitude: Number(ride.pickupLng),
+    address: ride.pickupAddress,
+    label: ride.pickupAddress ?? 'Pickup',
+  };
+  const drop = {
+    latitude: Number(ride.dropLat),
+    longitude: Number(ride.dropLng),
+    address: ride.dropAddress,
+    label: ride.dropAddress ?? 'Drop',
+  };
+  const estimatedFare = Number(ride.estimatedFare);
+  const pilotPayable = ride.commission ? Number(ride.commission.pilotPayable) : undefined;
+
   return {
     offerId: ride.id,
     rideId: ride.id,
     status: mapRideStatus(ride.status),
-    estimatedFare: Number(ride.estimatedFare),
+    estimatedFare,
+    estimatedFareINR: estimatedFare,
+    estimatedPayoutINR: pilotPayable,
     finalFare: ride.finalFare != null ? Number(ride.finalFare) : undefined,
     currency: ride.currency,
     mode: ride.mode,
-    pickup: {
-      latitude: Number(ride.pickupLat),
-      longitude: Number(ride.pickupLng),
-      address: ride.pickupAddress,
-    },
-    drop: {
-      latitude: Number(ride.dropLat),
-      longitude: Number(ride.dropLng),
-      address: ride.dropAddress,
-    },
+    dispatchMode: String(ride.mode).toLowerCase(),
+    pickup,
+    drop,
+    dropoff: drop,
     customerName: [ride.customer.firstName, ride.customer.lastName].filter(Boolean).join(' ') || 'Customer',
+    riderDisplayName:
+      [ride.customer.firstName, ride.customer.lastName].filter(Boolean).join(' ') || 'Customer',
     fareBreakdown: ride.fareQuote?.breakdown
       ? {
           base: Number(ride.fareQuote.breakdown.baseFare),
@@ -119,9 +149,12 @@ async function loadRideContract(rideId: string, pilotId: string) {
           time: Number(ride.fareQuote.breakdown.timeCharge),
           discount: Number(ride.fareQuote.breakdown.discountAmount),
           total: Number(ride.fareQuote.breakdown.total),
+          grossFare: Number(ride.fareQuote.breakdown.total),
+          platformFee: ride.commission ? Number(ride.commission.commissionAmount) : 0,
+          netPayout: pilotPayable,
         }
       : undefined,
-    pilotPayable: ride.commission ? Number(ride.commission.pilotPayable) : undefined,
+    pilotPayable,
   };
 }
 
@@ -133,13 +166,17 @@ pilotCompatRouter.post('/dispatch/online', async (req, res, next) => {
   try {
     if (!req.user?.pilotId) throw AppError.forbidden();
     const body = locationBody.partial({ latitude: true, longitude: true }).parse(req.body ?? {});
-    const result = await pilotsService.goOnline(req.user.pilotId);
-    if (body.latitude != null && body.longitude != null) {
-      await pilotsService.updateLocation(req.user.pilotId, {
-        latitude: body.latitude,
-        longitude: body.longitude,
-      });
-    }
+    const result = await pilotsService.goOnline(
+      req.user.pilotId,
+      body.latitude != null && body.longitude != null
+        ? {
+            latitude: body.latitude,
+            longitude: body.longitude,
+            heading: body.heading,
+            speedMps: body.speedMps,
+          }
+        : undefined,
+    );
     sendSuccess(res, {
       confirmed: true,
       sessionId: req.user.pilotId,
@@ -311,22 +348,65 @@ pilotCompatRouter.post('/trips/:rideId/cancel', async (req, res, next) => {
 pilotCompatRouter.get('/trips', async (req, res, next) => {
   try {
     if (!req.user?.pilotId) throw AppError.forbidden();
-    const rides = await prisma.ride.findMany({
-      where: { pilotId: req.user.pilotId },
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-    });
-    sendSuccess(res, {
-      trips: rides.map((r) => ({
-        id: r.id,
-        rideId: r.id,
-        status: mapRideStatus(r.status),
-        fare: Number(r.finalFare ?? r.estimatedFare),
-        currency: r.currency,
-        completedAt: r.completedAt?.toISOString() ?? null,
-        createdAt: r.createdAt.toISOString(),
-      })),
-    });
+    const pilotId = req.user.pilotId;
+    const [rides, offers] = await Promise.all([
+      prisma.ride.findMany({
+        where: {
+          pilotId,
+          status: {
+            in: [
+              'COMPLETED',
+              'PAYMENT_PENDING',
+              'PAID',
+              'SETTLED',
+              'CANCELLED',
+              'REJECTED',
+              'EXPIRED',
+              'NO_PILOT_FOUND',
+            ],
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+        include: {
+          commission: true,
+          payment: { select: { status: true } },
+          cashCollection: { select: { id: true } },
+          serviceCategory: { select: { name: true, code: true } },
+          tips: { select: { amount: true, status: true } },
+        },
+      }),
+      prisma.rideOffer.findMany({
+        where: { pilotId, status: { in: ['EXPIRED', 'REJECTED', 'CANCELLED'] } },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+        include: {
+          ride: {
+            include: {
+              serviceCategory: { select: { name: true, code: true } },
+            },
+          },
+        },
+      }),
+    ]);
+
+    const assignedIds = new Set(rides.map((ride) => ride.id));
+    const missed = offers
+      .filter((offer) => offer.ride && !assignedIds.has(offer.ride.id))
+      .map((offer) =>
+        toMissedOfferTrip({
+          id: offer.id,
+          status: offer.status,
+          createdAt: offer.createdAt,
+          ride: offer.ride,
+        }),
+      );
+
+    const trips = [...rides.map((ride) => toPilotTripHistory(ride)), ...missed].sort(
+      (a, b) => Date.parse(b.completedAt) - Date.parse(a.completedAt),
+    );
+
+    sendSuccess(res, { trips });
   } catch (error) {
     next(error);
   }
@@ -336,26 +416,74 @@ pilotCompatRouter.get('/earnings', async (req, res, next) => {
   try {
     if (!req.user?.pilotId) throw AppError.forbidden();
     const period = String(req.query.period ?? 'today');
-    const since = periodStart(period);
-    const commissions = await prisma.commission.findMany({
+    const since = earningsPeriodStart(period);
+    const rides = await prisma.ride.findMany({
       where: {
-        ride: { pilotId: req.user.pilotId, completedAt: { gte: since } },
+        pilotId: req.user.pilotId,
+        status: { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] },
+        completedAt: { not: null, gte: since },
       },
-      include: { ride: true },
+      orderBy: { completedAt: 'desc' },
+      take: 400,
+      include: {
+        commission: true,
+        tips: { select: { amount: true, status: true } },
+      },
     });
-    const gross = commissions.reduce((s, c) => s + Number(c.fareAmount), 0);
-    const net = commissions.reduce((s, c) => s + Number(c.pilotPayable), 0);
-    sendSuccess(res, {
-      label: period,
-      gross,
-      net,
-      trips: commissions.length,
-      currency: 'INR',
-    });
+    sendSuccess(res, buildPilotEarnings(period, rides));
   } catch (error) {
     next(error);
   }
 });
+
+const identitySelfieBody = z.object({
+  imageBase64: z.string().min(32).max(10_000_000),
+  mimeType: z.string().min(3).max(128).default('image/jpeg'),
+  fileName: z.string().min(1).max(200).optional(),
+});
+
+function imageMime(header: unknown): string {
+  const type = String(header ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  return type.startsWith('image/') ? type : 'image/jpeg';
+}
+
+pilotCompatRouter.post(
+  '/identity-selfie',
+  express.raw({
+    type: (req) => {
+      const type = String(req.headers['content-type'] ?? '').toLowerCase();
+      return (
+        type.startsWith('image/') ||
+        type.startsWith('application/octet-stream') ||
+        type === ''
+      );
+    },
+    limit: '6mb',
+  }),
+  (req, res, next) => {
+    if (Buffer.isBuffer(req.body)) {
+      next();
+      return;
+    }
+    validateRequest({ body: identitySelfieBody })(req, res, next);
+  },
+  async (req, res, next) => {
+    try {
+      if (!req.user?.pilotId) throw AppError.forbidden();
+      const result = Buffer.isBuffer(req.body)
+        ? await pilotsService.storeIdentitySelfie(
+            req.user.pilotId,
+            req.body,
+            imageMime(req.headers['content-type']),
+            typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : undefined,
+          )
+        : await pilotsService.uploadIdentitySelfie(req.user.pilotId, req.body);
+      sendSuccess(res, result);
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 pilotCompatRouter.get('/payouts', async (req, res, next) => {
   try {
@@ -370,7 +498,10 @@ pilotCompatRouter.get('/payouts', async (req, res, next) => {
         id: p.id,
         amount: Number(p.amount),
         currency: p.currency,
-        status: p.status.toLowerCase(),
+        status: p.status === 'CANCELLED' ? 'failed' : p.status.toLowerCase(),
+        date: (p.processedAt ?? p.createdAt).toISOString(),
+        destinationMasked: 'Bank account',
+        referenceId: p.reference ?? p.id.slice(0, 8).toUpperCase(),
         periodStart: p.periodStart.toISOString(),
         periodEnd: p.periodEnd.toISOString(),
         processedAt: p.processedAt?.toISOString() ?? null,
@@ -381,9 +512,3 @@ pilotCompatRouter.get('/payouts', async (req, res, next) => {
   }
 });
 
-function periodStart(period: string): Date {
-  const now = new Date();
-  if (period === 'week') return new Date(now.getTime() - 7 * 86400000);
-  if (period === 'month') return new Date(now.getTime() - 30 * 86400000);
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-}

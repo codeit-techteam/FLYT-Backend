@@ -21,4 +21,13 @@ describe('Ride state transitions', () => {
     expect(canTransition(RideStatus.PAID, RideStatus.SETTLED)).toBe(true);
     expect(canTransition(RideStatus.PAID, RideStatus.IN_PROGRESS)).toBe(false);
   });
+
+  it('allows COMPLETED settlement path', () => {
+    expect(canTransition(RideStatus.COMPLETED, RideStatus.PAYMENT_PENDING)).toBe(true);
+    expect(canTransition(RideStatus.COMPLETED, RideStatus.PAID)).toBe(true);
+  });
+
+  it('rejects duplicate transition onto same status via table', () => {
+    expect(canTransition(RideStatus.ARRIVED, RideStatus.ARRIVED)).toBe(false);
+  });
 });

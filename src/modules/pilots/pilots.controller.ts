@@ -43,7 +43,16 @@ export class PilotsController {
   online = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       if (!req.user?.pilotId) throw AppError.forbidden();
-      sendSuccess(res, await pilotsService.goOnline(req.user.pilotId));
+      const loc =
+        req.body?.latitude != null && req.body?.longitude != null
+          ? {
+              latitude: Number(req.body.latitude),
+              longitude: Number(req.body.longitude),
+              heading: req.body.heading != null ? Number(req.body.heading) : undefined,
+              speedMps: req.body.speedMps != null ? Number(req.body.speedMps) : undefined,
+            }
+          : undefined;
+      sendSuccess(res, await pilotsService.goOnline(req.user.pilotId, loc));
     } catch (error) {
       next(error);
     }

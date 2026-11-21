@@ -24,13 +24,27 @@ const envSchema = z.object({
   OTP_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
   OTP_LENGTH: z.coerce.number().int().min(4).max(8).default(6),
   OTP_PROVIDER: z.enum(['development', 'msg91']).default('development'),
+  /**
+   * Fixed OTP used only when OTP_PROVIDER=development and NODE_ENV!==production.
+   * Empty string = generate a random OTP (still returned as `devOtp` in the API response).
+   */
+  DEV_FIXED_OTP: z.string().regex(/^\d{4,8}$/).optional().default('123456'),
 
   MSG91_AUTH_KEY: z.string().optional().default(''),
   MSG91_SENDER_ID: z.string().optional().default(''),
   MSG91_TEMPLATE_ID: z.string().optional().default(''),
 
+  /** Preferred server-side Maps key name. */
+  GOOGLE_MAPS_SERVER_API_KEY: z.string().optional().default(''),
+  /** Legacy alias — still supported. */
   GOOGLE_MAPS_API_KEY: z.string().optional().default(''),
   MAPS_PROVIDER: z.enum(['development', 'google']).default('development'),
+  /**
+   * When false, pickups anywhere in SERVICE_AREA_COUNTRY are allowed.
+   * Ignored when NODE_ENV=production — production always enforces zones.
+   */
+  SERVICE_AREA_ENFORCEMENT: z.enum(['true', 'false']).optional(),
+  SERVICE_AREA_COUNTRY: z.string().min(2).max(2).default('IN'),
 
   RAZORPAY_KEY_ID: z.string().optional().default(''),
   RAZORPAY_KEY_SECRET: z.string().optional().default(''),
@@ -58,10 +72,37 @@ const envSchema = z.object({
   MATCHING_WEIGHT_QUALITY: z.coerce.number().default(0.1),
   DISPATCH_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   DISPATCH_MAX_RETRIES: z.coerce.number().int().positive().default(5),
+  /** Wall-clock limit for a ride to stay in REQUESTED/SEARCHING/OFFERED before NO_PILOT_FOUND. */
+  DISPATCH_SEARCH_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(180),
+  DISPATCH_RETRY_DELAY_SECONDS: z.coerce.number().int().positive().default(5),
   LOCATION_STALE_SECONDS: z.coerce.number().int().positive().default(60),
 
+  /** Verified DOB minimum age for Silver Mode (backend-authoritative). */
+  SILVER_MIN_AGE_YEARS: z.coerce.number().int().min(50).max(100).default(60),
   SILVER_DISCOUNT_PERCENT: z.coerce.number().min(0).max(100).default(10),
+  /** Silver ranking: ETA-first for senior pickup priority (must not bypass hard filters). */
+  SILVER_MATCHING_WEIGHT_ETA: z.coerce.number().default(0.5),
+  SILVER_MATCHING_WEIGHT_DISTANCE: z.coerce.number().default(0.2),
+  SILVER_MATCHING_WEIGHT_AVAILABILITY: z.coerce.number().default(0.15),
+  SILVER_MATCHING_WEIGHT_QUALITY: z.coerce.number().default(0.1),
+  SILVER_MATCHING_WEIGHT_FRESHNESS: z.coerce.number().default(0.05),
+  /** Modest search-radius multiplier for Silver (e.g. 1.2 = +20%). Does not starve other modes. */
+  SILVER_MATCHING_RADIUS_MULTIPLIER: z.coerce.number().min(1).max(2).default(1.2),
+  /** Extra dispatch retries for Silver rides on top of DISPATCH_MAX_RETRIES. */
+  SILVER_DISPATCH_RETRY_BONUS: z.coerce.number().int().min(0).max(10).default(2),
+  /** Extra search wall-clock seconds for Silver rides. */
+  SILVER_SEARCH_TIMEOUT_BONUS_SECONDS: z.coerce.number().int().min(0).max(300).default(60),
   DEFAULT_COMMISSION_PERCENT: z.coerce.number().min(0).max(100).default(20),
+  /** Fare quote lock TTL (seconds). Spec target 2–5 minutes. */
+  FARE_QUOTE_TTL_SECONDS: z.coerce.number().int().min(60).max(600).default(300),
+  /** Demand-based surge pricing master switch (policies still required). */
+  SURGE_PRICING_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  SURGE_RECALC_INTERVAL_MS: z.coerce.number().int().positive().default(30_000),
+  SURGE_SNAPSHOT_INTERVAL_SECONDS: z.coerce.number().int().positive().default(60),
+  SURGE_QUOTE_EXPIRY_INTERVAL_MS: z.coerce.number().int().positive().default(60_000),
 
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(100),
@@ -69,6 +110,51 @@ const envSchema = z.object({
 
   SOCKET_PING_INTERVAL: z.coerce.number().int().positive().default(25_000),
   SOCKET_PING_TIMEOUT: z.coerce.number().int().positive().default(20_000),
+
+  /** development = labelled mock (never a real voice bridge); exotel = production India voice */
+  VOICE_PROVIDER: z.enum(['development', 'exotel']).default('development'),
+  EXOTEL_SID: z.string().optional().default(''),
+  EXOTEL_API_KEY: z.string().optional().default(''),
+  EXOTEL_API_TOKEN: z.string().optional().default(''),
+  EXOTEL_SUBDOMAIN: z.string().optional().default('api.exotel.com'),
+  EXOTEL_CALLER_ID: z.string().optional().default(''),
+  EXOTEL_WEBHOOK_SECRET: z.string().optional().default(''),
+  SAFETY_OPERATOR_ASSIGNMENT_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(60),
+  /** When true, busy operators enqueue the request as QUEUED instead of FAILED. */
+  SAFETY_ASSISTANCE_QUEUE_WHEN_BUSY: z.enum(['true', 'false']).default('true'),
+
+  /** SOS Emergency Response configuration (overridable via sos_config table). */
+  SOS_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(18),
+  SOS_OFFER_BATCH_SIZE: z.coerce.number().int().positive().default(3),
+  SOS_WEIGHT_ETA: z.coerce.number().default(0.45),
+  SOS_WEIGHT_DISTANCE: z.coerce.number().default(0.25),
+  SOS_WEIGHT_AVAILABILITY: z.coerce.number().default(0.15),
+  SOS_WEIGHT_QUALITY: z.coerce.number().default(0.15),
+  SOS_BASE_REWARD_INR: z.coerce.number().nonnegative().default(100),
+  SOS_ADDITIONAL_REWARD_INR: z.coerce.number().nonnegative().default(50),
+  SOS_MAX_REWARD_INR: z.coerce.number().positive().default(250),
+  SOS_COOLDOWN_MINUTES: z.coerce.number().int().positive().default(60),
+  SOS_MAX_EMERGENCY_CONTACTS: z.coerce.number().int().positive().default(5),
+  SOS_LOCATION_SHARE_TTL_MINUTES: z.coerce.number().int().positive().default(120),
+  SOS_STALE_LOCATION_SECONDS: z.coerce.number().int().positive().default(90),
+  SOS_ALLOW_UNVERIFIED_LIVE_LINK: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  SOS_PUBLIC_SHARE_BASE_URL: z.string().optional().default(''),
+
+  /** Live H3 demand heatmap (overridable via heatmap_configurations table). */
+  HEATMAP_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  HEATMAP_DEFAULT_CITY_ID: z.string().default('hyderabad'),
+  HEATMAP_DEFAULT_RESOLUTION: z.coerce.number().int().min(8).max(9).default(8),
+  HEATMAP_DEMAND_WINDOW_SECONDS: z.coerce.number().int().positive().default(300),
+  HEATMAP_PILOT_FRESHNESS_SECONDS: z.coerce.number().int().positive().default(60),
+  HEATMAP_BROADCAST_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
+  HEATMAP_AGGREGATION_INTERVAL_MS: z.coerce.number().int().positive().default(15_000),
+  HEATMAP_SNAPSHOT_INTERVAL_SECONDS: z.coerce.number().int().positive().default(60),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -91,6 +177,9 @@ export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
     if (parsed.data.PAYMENT_PROVIDER === 'razorpay' && !parsed.data.RAZORPAY_KEY_ID) {
       throw new Error('RAZORPAY credentials required when PAYMENT_PROVIDER=razorpay in production');
     }
+    if (parsed.data.VOICE_PROVIDER === 'exotel' && !parsed.data.EXOTEL_SID) {
+      throw new Error('EXOTEL credentials required when VOICE_PROVIDER=exotel in production');
+    }
   }
 
   cachedEnv = parsed.data;
@@ -109,4 +198,10 @@ export function corsOrigins(): string[] {
     .CORS_ORIGINS.split(',')
     .map((origin) => origin.trim())
     .filter(Boolean);
+}
+
+/** Server-side Google Maps key (never send to clients). */
+export function googleMapsServerApiKey(): string {
+  const e = env();
+  return e.GOOGLE_MAPS_SERVER_API_KEY || e.GOOGLE_MAPS_API_KEY || '';
 }

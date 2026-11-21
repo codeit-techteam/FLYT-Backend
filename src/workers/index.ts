@@ -4,13 +4,33 @@ import { connectDatabase, disconnectDatabase } from '../config/database';
 import { connectRedis, disconnectRedis } from '../config/redis';
 import { logger } from '../config/logger';
 import { getBullConnection } from '../infrastructure/queues/connection';
-import { RIDE_QUEUE } from '../infrastructure/queues/ride.queue';
+import { RIDE_QUEUE, ensureRideSearchTimeoutJob } from '../infrastructure/queues/ride.queue';
 import { PAYMENT_QUEUE } from '../infrastructure/queues/payment.queue';
 import { NOTIFICATION_QUEUE } from '../infrastructure/queues/notification.queue';
+import { SOS_QUEUE } from '../infrastructure/queues/sos.queue';
+import {
+  HEATMAP_QUEUE,
+  ensureHeatmapRepeatableJobs,
+} from '../infrastructure/queues/heatmap.queue';
+import {
+  SURGE_QUEUE,
+  ensureSurgeRepeatableJobs,
+} from '../infrastructure/queues/surge.queue';
 import { dispatchService } from '../modules/dispatch/dispatch.service';
 import { paymentsService } from '../modules/payments/payments.service';
+import { sosNotificationService } from '../modules/sos/sos-notification.service';
+import { sosDispatchService } from '../modules/sos/sos-dispatch.service';
+import { sosCompensationService } from '../modules/sos/sos-compensation.service';
+import { heatmapAggregationService } from '../modules/heatmap/services/heatmap-aggregation.service';
+import { heatmapBroadcastService } from '../modules/heatmap/services/heatmap-broadcast.service';
+import { ensureHeatmapCityRecords, listHeatmapCityIds } from '../modules/heatmap/heatmap-cities';
+import { HEATMAP_DEFAULT_CITY_ID } from '../modules/heatmap/heatmap.constants';
+import { surgeWorkerService } from '../modules/pricing/services/surge-worker.service';
 import { prisma } from '../config/database';
 import { getPushProvider } from '../infrastructure/notifications';
+import { getSocketGateway } from '../config/socket';
+import { recordSosEvent } from '../modules/sos/sos.audit';
+import { getSosConfig } from '../modules/sos/sos.config';
 
 async function main(): Promise<void> {
   loadEnv();
@@ -26,6 +46,9 @@ async function main(): Promise<void> {
         await dispatchService.expireOffer(job.data.offerId as string);
       } else if (job.name === 'dispatch-retry') {
         await dispatchService.startDispatch(job.data.rideId as string);
+      } else if (job.name === 'search-timeout') {
+        const n = await dispatchService.expireStaleSearches();
+        if (n > 0) logger.info({ count: n }, 'Expired stale ride searches');
       } else if (job.name === 'cleanup-locations') {
         const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
         await prisma.pilotLocationHistory.deleteMany({
@@ -68,7 +91,144 @@ async function main(): Promise<void> {
     { connection },
   );
 
-  for (const worker of [rideWorker, paymentWorker, notificationWorker]) {
+  const sosWorker = new Worker(
+    SOS_QUEUE,
+    async (job) => {
+      const incidentId = job.data.incidentId as string;
+      switch (job.name) {
+        case 'notify-contacts':
+          await sosNotificationService.notifyEmergencyContacts(incidentId);
+          break;
+        case 'notify-admin':
+          await sosNotificationService.notifyAdmin(incidentId, {
+            responderConflict: Boolean(job.data.responderConflict),
+          });
+          break;
+        case 'search-responders':
+        case 'expand-radius':
+          await sosDispatchService.searchAndOffer(
+            incidentId,
+            Number(job.data.stage ?? 0),
+          );
+          break;
+        case 'expire-offers':
+          await sosDispatchService.expireOffers(
+            incidentId,
+            Number(job.data.stage ?? 0),
+            (job.data.offerIds as string[]) ?? [],
+          );
+          break;
+        case 'stale-location-check': {
+          const incident = await prisma.sOSIncident.findUnique({ where: { id: incidentId } });
+          if (!incident || incident.resolvedAt || incident.closedAt) break;
+          const cfg = await getSosConfig();
+          const lastAt = incident.lastLocationAt?.getTime() ?? 0;
+          if (Date.now() - lastAt > cfg.staleLocationSeconds * 1000) {
+            await prisma.sOSIncident.update({
+              where: { id: incidentId },
+              data: { locationStale: true },
+            });
+            await recordSosEvent({
+              incidentId,
+              eventType: 'LOCATION_STALE',
+              actorRole: 'SYSTEM',
+            });
+            getSocketGateway()?.emitToAdmin('admin:sos:location', {
+              incidentId,
+              stale: true,
+              lastLocationAt: incident.lastLocationAt?.toISOString() ?? null,
+            });
+            getSocketGateway()?.emitToRoom(`sos:incident:${incidentId}`, 'sos:location', {
+              incidentId,
+              stale: true,
+            });
+          }
+          break;
+        }
+        case 'cooldown-expiry':
+          await sosCompensationService.expireCooldowns();
+          break;
+        case 'notify-retry':
+          if (job.data.kind === 'contacts') {
+            await sosNotificationService.notifyEmergencyContacts(incidentId);
+          } else if (job.data.kind === 'admin') {
+            await sosNotificationService.notifyAdmin(incidentId);
+          }
+          break;
+        default:
+          logger.warn({ name: job.name }, 'Unknown SOS job');
+      }
+    },
+    { connection },
+  );
+
+  const heatmapWorker = new Worker(
+    HEATMAP_QUEUE,
+    async (job) => {
+      const cityIds: string[] = job.data?.cityId
+        ? [String(job.data.cityId)]
+        : await listHeatmapCityIds();
+      switch (job.name) {
+        case 'aggregate-dirty':
+          await heatmapAggregationService.processDirtyCities(cityIds);
+          break;
+        case 'persist-snapshots':
+          for (const cityId of cityIds) {
+            await heatmapAggregationService.persistSnapshots(cityId);
+          }
+          break;
+        case 'flush-broadcast':
+          await heatmapBroadcastService.flush();
+          break;
+        case 'recover':
+          await import('../modules/heatmap/services/heatmap.service').then(({ heatmapService }) =>
+            heatmapService.recover(cityIds[0] ?? HEATMAP_DEFAULT_CITY_ID),
+          );
+          break;
+        default:
+          logger.warn({ name: job.name }, 'Unknown heatmap job');
+      }
+    },
+    { connection },
+  );
+
+  const surgeWorker = new Worker(
+    SURGE_QUEUE,
+    async (job) => {
+      const cityId = (job.data?.cityId as string | undefined) ?? 'hyderabad';
+      switch (job.name) {
+        case 'recalculate-dirty':
+          await surgeWorkerService.processDirtyCity(cityId);
+          break;
+        case 'persist-snapshots':
+          await surgeWorkerService.persistRecentSnapshots(cityId);
+          break;
+        case 'expire-quotes':
+          await surgeWorkerService.expireQuotes();
+          break;
+        case 'activate-policies':
+          await surgeWorkerService.activateScheduledPolicies();
+          break;
+        default:
+          logger.warn({ name: job.name }, 'Unknown surge pricing job');
+      }
+    },
+    { connection },
+  );
+
+  await ensureHeatmapCityRecords();
+  await ensureHeatmapRepeatableJobs();
+  await ensureSurgeRepeatableJobs();
+  await ensureRideSearchTimeoutJob();
+
+  for (const worker of [
+    rideWorker,
+    paymentWorker,
+    notificationWorker,
+    sosWorker,
+    heatmapWorker,
+    surgeWorker,
+  ]) {
     worker.on('failed', (job, err) => {
       logger.error({ jobId: job?.id, name: job?.name, err }, 'Worker job failed');
     });
@@ -81,7 +241,14 @@ async function main(): Promise<void> {
 
   const shutdown = async () => {
     logger.info('Shutting down workers...');
-    await Promise.all([rideWorker.close(), paymentWorker.close(), notificationWorker.close()]);
+    await Promise.all([
+      rideWorker.close(),
+      paymentWorker.close(),
+      notificationWorker.close(),
+      sosWorker.close(),
+      heatmapWorker.close(),
+      surgeWorker.close(),
+    ]);
     await disconnectRedis();
     await disconnectDatabase();
     process.exit(0);

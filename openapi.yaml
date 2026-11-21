@@ -1,22 +1,114 @@
 openapi: 3.0.3
 info:
   title: FLYT Mobility API
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    Production foundation for the FLYT ride-hailing platform.
-    All business state changes are authoritative on the server.
-    Socket.IO is used for realtime updates only.
+    Combined API for **FLYT Customer**, **FLYT-Pilot**, and **FLYT-ADMIN**.
+
+    - Base path: `/api/v1`
+    - Auth: Bearer JWT (Customer / Pilot OTP, Admin password)
+    - Envelope: `{ success, data }` / `{ success: false, error }`
+    - Realtime: Socket.IO (see `docs/SOCKET_EVENT_CONTRACT.md`)
+    - Full catalog by app: `docs/COMBINED_API.md`
+
+    Prefer Swagger **Authorize** with an access token after login.
 servers:
   - url: http://localhost:5050/api/v1
     description: Local development
 tags:
   - name: Auth
+    description: Shared OTP / refresh / admin login
   - name: Customers
+    description: Customer app profile
   - name: Pilots
+    description: Pilot profile, dispatch, trips, earnings
   - name: Rides
+    description: Quotes, booking, trip lifecycle
   - name: Payments
+    description: Razorpay / cash settlement
   - name: Admin
+    description: Admin console ops & surge policies
   - name: Safety
+    description: Legacy customer safety aliases
+  - name: SOS
+    description: Customer + Pilot emergency SOS
+  - name: SOS Responder
+    description: Pilot SOS responder programme
+  - name: SOS Admin
+    description: Admin SOS operations
+  - name: Safety Assistance
+    description: She Mode HELP / operators
+  - name: Heatmap
+    description: Demand/supply H3 heatmap
+  - name: Maps
+    description: Google Maps Platform proxy (Routes, Places New, Geocoding) — never exposes server API key
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    IncidentId:
+      name: incidentId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ContactId:
+      name: contactId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    OfferId:
+      name: offerId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CompensationId:
+      name: compensationId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    OperatorId:
+      name: operatorId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    SosLocationBody:
+      type: object
+      properties:
+        latitude: { type: number, minimum: -90, maximum: 90, example: 17.385 }
+        longitude: { type: number, minimum: -180, maximum: 180, example: 78.4867 }
+        accuracy: { type: number, example: 12 }
+        recordedAt: { type: string, format: date-time }
+        activeRideId: { type: string, format: uuid }
+        incidentType:
+          type: string
+          enum: [CUSTOMER_SOS, PILOT_SOS, ASSISTANCE_ESCALATION, MANUAL_ADMIN]
+        source: { type: string, example: app }
+        notes: { type: string }
+        idempotencyKey: { type: string }
+    EmergencyContactBody:
+      type: object
+      required: [name, phone]
+      properties:
+        name: { type: string, example: Priya }
+        phone: { type: string, example: "+919876543210" }
+        relationship: { type: string, example: Sister }
+        relation: { type: string }
+        isPrimary: { type: boolean }
+        notifyOnSos: { type: boolean, default: true }
+    ReasonBody:
+      type: object
+      properties:
+        reason: { type: string }
 paths:
   /auth/send-otp:
     post:
@@ -221,6 +313,89 @@ paths:
       responses:
         "200":
           description: Rejected
+  /pricing/estimate:
+    get:
+      tags: [Rides]
+      security: [{ bearerAuth: [] }]
+      summary: Quick fare estimate (query params)
+      parameters:
+        - in: query
+          name: pickupLat
+          required: true
+          schema: { type: number }
+        - in: query
+          name: pickupLng
+          required: true
+          schema: { type: number }
+        - in: query
+          name: dropLat
+          required: true
+          schema: { type: number }
+        - in: query
+          name: dropLng
+          required: true
+          schema: { type: number }
+        - in: query
+          name: serviceCategoryId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: mode
+          schema: { type: string, enum: [STANDARD, SHE, SILVER] }
+      responses:
+        "200":
+          description: Estimate with surge metadata
+  /pricing/quotes:
+    post:
+      tags: [Rides]
+      security: [{ bearerAuth: [] }]
+      summary: Create locked fare quote
+      responses:
+        "201":
+          description: Quote created
+  /admin/pricing/surge:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: List surge pricing policies
+      parameters:
+        - in: query
+          name: cityId
+          schema: { type: string }
+      responses:
+        "200":
+          description: Policies + active snapshots
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Create surge pricing policy
+      responses:
+        "201":
+          description: Created
+  /admin/pricing/surge/analytics:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Surge analytics snapshots
+      responses:
+        "200":
+          description: Analytics
+  /admin/pricing/surge/history:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Surge policy audit history
+      responses:
+        "200":
+          description: Audit rows
+  /admin/pricing/surge/emergency-disable:
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Emergency-disable all surge
+      responses:
+        "200":
+          description: Disabled
   /rides/quote:
     post:
       tags: [Rides]
@@ -229,6 +404,14 @@ paths:
       responses:
         "200":
           description: Quote with breakdown
+  /rides/rate-card:
+    post:
+      tags: [Rides]
+      security: [{ bearerAuth: [] }]
+      summary: Rate card — bookable quotes for all priced service categories
+      responses:
+        "200":
+          description: Mode-resolved options with fare breakdowns
   /rides:
     post:
       tags: [Rides]
@@ -395,13 +578,1380 @@ paths:
     post:
       tags: [Safety]
       security: [{ bearerAuth: [] }]
-      summary: Trigger SOS incident
+      summary: Legacy customer SOS (delegates to /sos/trigger)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rideId: { type: string, format: uuid }
+                latitude: { type: number }
+                longitude: { type: number }
+                notes: { type: string }
       responses:
         "201":
           description: SOS created
-components:
-  securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
+  /safety/trip-share:
+    post:
+      tags: [Safety]
+      security: [{ bearerAuth: [] }]
+      summary: Create trip share link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rideId]
+              properties:
+                rideId: { type: string, format: uuid }
+                expiresInMinutes: { type: integer, maximum: 1440 }
+      responses:
+        "201":
+          description: Share created
+
+  # ── SOS (Customer + Pilot) ─────────────────────────────────────────────────
+  /sos/trigger:
+    post:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Trigger SOS emergency incident
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SosLocationBody'
+      responses:
+        "201":
+          description: Incident created (or idempotent replay)
+  /sos/active:
+    get:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Get active SOS for current user
+      responses:
+        "200":
+          description: Active incident or null
+  /sos:
+    get:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: List SOS history for current user
+      responses:
+        "200":
+          description: Incident list
+  /sos/emergency-contacts:
+    get:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: List emergency contacts
+      responses:
+        "200":
+          description: Contacts
+    post:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Add emergency contact
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyContactBody'
+      responses:
+        "201":
+          description: Contact created
+  /sos/emergency-contacts/{contactId}:
+    patch:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Update emergency contact
+      parameters:
+        - $ref: '#/components/parameters/ContactId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/EmergencyContactBody'
+                - type: object
+                  properties:
+                    allowLiveLink: { type: boolean }
+      responses:
+        "200":
+          description: Updated
+    delete:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Delete emergency contact
+      parameters:
+        - $ref: '#/components/parameters/ContactId'
+      responses:
+        "200":
+          description: Deleted
+  /sos/emergency-contacts/{contactId}/verify:
+    post:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Request or submit contact verification OTP
+      parameters:
+        - $ref: '#/components/parameters/ContactId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                otp: { type: string }
+                requestOtp: { type: boolean }
+      responses:
+        "200":
+          description: OTP sent or contact verified
+  /sos/{incidentId}:
+    get:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Get SOS incident detail
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      responses:
+        "200":
+          description: Incident
+  /sos/{incidentId}/cancel:
+    post:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Cancel SOS incident
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReasonBody'
+      responses:
+        "200":
+          description: Cancelled
+  /sos/{incidentId}/false-alarm:
+    post:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Mark SOS as false alarm
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReasonBody'
+      responses:
+        "200":
+          description: Marked false alarm
+  /sos/{incidentId}/location:
+    post:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Update live SOS location
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [latitude, longitude]
+              properties:
+                latitude: { type: number }
+                longitude: { type: number }
+                accuracy: { type: number }
+                heading: { type: number }
+                speed: { type: number }
+                recordedAt: { type: string, format: date-time }
+                source: { type: string }
+      responses:
+        "200":
+          description: Location updated
+    get:
+      tags: [SOS]
+      security: [{ bearerAuth: [] }]
+      summary: Get latest SOS location
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      responses:
+        "200":
+          description: Latest location
+  /public/sos/{token}:
+    get:
+      tags: [SOS]
+      summary: Public live-location share for emergency contacts (token-gated)
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Shared location payload
+
+  # ── Pilot SOS Responder ────────────────────────────────────────────────────
+  /pilot/sos-responder/opt-in:
+    post:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Opt into SOS responder programme
+      responses:
+        "200":
+          description: Opted in
+  /pilot/sos-responder/opt-out:
+    post:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Opt out of SOS responder programme
+      responses:
+        "200":
+          description: Opted out
+  /pilot/sos-responder/status:
+    get:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Responder programme status
+      responses:
+        "200":
+          description: Status
+  /pilot/sos-responder/offers:
+    get:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: List pending SOS offers
+      responses:
+        "200":
+          description: Offers
+  /pilot/sos-responder/offers/{offerId}/accept:
+    post:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Accept SOS offer
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      responses:
+        "200":
+          description: Accepted
+  /pilot/sos-responder/offers/{offerId}/reject:
+    post:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Reject SOS offer
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReasonBody'
+      responses:
+        "200":
+          description: Rejected
+  /pilot/sos-responder/{incidentId}/en-route:
+    post:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Mark responder en route
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      responses:
+        "200":
+          description: En route
+  /pilot/sos-responder/{incidentId}/arrived:
+    post:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Mark responder arrived
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      responses:
+        "200":
+          description: Arrived
+  /pilot/sos-responder/{incidentId}/complete:
+    post:
+      tags: [SOS Responder]
+      security: [{ bearerAuth: [] }]
+      summary: Complete SOS assistance
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notes: { type: string }
+      responses:
+        "200":
+          description: Completed
+
+  # ── Admin SOS ──────────────────────────────────────────────────────────────
+  /admin/sos/dashboard:
+    get:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: SOS dashboard KPIs
+      responses:
+        "200":
+          description: KPIs
+  /admin/sos/incidents:
+    get:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: List SOS incidents
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string }
+        - in: query
+          name: triggeredByRole
+          schema: { type: string }
+        - in: query
+          name: unassigned
+          schema: { type: boolean }
+        - in: query
+          name: limit
+          schema: { type: integer }
+        - in: query
+          name: offset
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Incidents
+  /admin/sos/incidents/{incidentId}:
+    get:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Get SOS incident (admin)
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      responses:
+        "200":
+          description: Incident detail
+  /admin/sos/incidents/{incidentId}/acknowledge:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Acknowledge SOS incident
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notes: { type: string }
+      responses:
+        "200":
+          description: Acknowledged
+  /admin/sos/incidents/{incidentId}/notes:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Add admin note
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [notes]
+              properties:
+                notes: { type: string }
+      responses:
+        "200":
+          description: Note added
+  /admin/sos/incidents/{incidentId}/escalate:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Escalate to external authorities
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notes: { type: string }
+                externalReference: { type: string }
+      responses:
+        "200":
+          description: Escalated
+  /admin/sos/incidents/{incidentId}/resolve:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Resolve SOS incident
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+                close: { type: boolean }
+      responses:
+        "200":
+          description: Resolved
+  /admin/sos/incidents/{incidentId}/assign-responder:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Manually assign responder pilot
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pilotId]
+              properties:
+                pilotId: { type: string, format: uuid }
+                notes: { type: string }
+      responses:
+        "200":
+          description: Assigned
+  /admin/sos/incidents/{incidentId}/reassign-responder:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Reassign responder pilot
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pilotId]
+              properties:
+                pilotId: { type: string, format: uuid }
+                notes: { type: string }
+      responses:
+        "200":
+          description: Reassigned
+  /admin/sos/incidents/{incidentId}/verify-assistance:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Verify assistance and estimate compensation
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      responses:
+        "200":
+          description: Verified
+  /admin/sos/incidents/{incidentId}/expand-search:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Expand responder search radius
+      parameters:
+        - $ref: '#/components/parameters/IncidentId'
+      responses:
+        "200":
+          description: Search expanded
+  /admin/sos/responders:
+    get:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: List opted-in responders
+      responses:
+        "200":
+          description: Responders
+  /admin/sos/compensation:
+    get:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: List compensation records
+      parameters:
+        - in: query
+          name: approvalStatus
+          schema: { type: string }
+      responses:
+        "200":
+          description: Compensation list
+  /admin/sos/compensation/{compensationId}/approve:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Approve compensation
+      parameters:
+        - $ref: '#/components/parameters/CompensationId'
+      responses:
+        "200":
+          description: Approved
+  /admin/sos/compensation/{compensationId}/reject:
+    post:
+      tags: [SOS Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Reject compensation
+      parameters:
+        - $ref: '#/components/parameters/CompensationId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReasonBody'
+      responses:
+        "200":
+          description: Rejected
+
+  # ── Safety Assistance (She Mode Help) ──────────────────────────────────────
+  /safety-assistance/request:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Request safety assistance (customer)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rideId]
+              properties:
+                rideId: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Session created
+  /safety-assistance/active:
+    get:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Get active assistance session
+      responses:
+        "200":
+          description: Active session or null
+  /safety-assistance/{sessionId}:
+    get:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Get assistance session
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Session
+  /safety-assistance/{sessionId}/cancel:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Cancel assistance (customer)
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Cancelled
+  /safety-assistance/{sessionId}/end:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: End assistance (customer)
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Ended
+  /safety-assistance/{sessionId}/retry-call:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Retry operator call
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Call retried
+  /admin/safety-assistance/stats:
+    get:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Assistance dashboard stats
+      responses:
+        "200":
+          description: Stats
+  /admin/safety-assistance:
+    get:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: List assistance sessions
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Sessions
+  /admin/safety-assistance/{sessionId}:
+    get:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Get assistance session (admin)
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Session
+  /admin/safety-assistance/{sessionId}/assign:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Accept / assign session to self
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Assigned
+  /admin/safety-assistance/{sessionId}/reassign:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Reassign to another operator
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operatorId]
+              properties:
+                operatorId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Reassigned
+  /admin/safety-assistance/{sessionId}/escalate:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Escalate assistance to SOS
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notes: { type: string }
+      responses:
+        "200":
+          description: Escalated
+  /admin/safety-assistance/{sessionId}/notes:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Add operator note
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [note]
+              properties:
+                note: { type: string }
+      responses:
+        "200":
+          description: Note added
+  /admin/safety-assistance/{sessionId}/end:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: End assistance (operator/admin)
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        "200":
+          description: Ended
+  /admin/safety-assistance/{sessionId}/retry-call:
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Retry call (admin)
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Retried
+  /admin/safety-assistance/{sessionId}/pilot-location:
+    get:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Get pilot location for session
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        "200":
+          description: Pilot location
+  /admin/safety-operators:
+    get:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: List safety operators
+      responses:
+        "200":
+          description: Operators
+    post:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Create / upsert safety operator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, displayName, phone]
+              properties:
+                userId: { type: string, format: uuid }
+                displayName: { type: string }
+                phone: { type: string }
+                avatarUrl: { type: string, format: uri }
+                isAvailable: { type: boolean }
+      responses:
+        "201":
+          description: Created
+  /admin/safety-operators/{operatorId}:
+    patch:
+      tags: [Safety Assistance]
+      security: [{ bearerAuth: [] }]
+      summary: Update safety operator
+      parameters:
+        - $ref: '#/components/parameters/OperatorId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                isAvailable: { type: boolean }
+                displayName: { type: string }
+                phone: { type: string }
+      responses:
+        "200":
+          description: Updated
+
+  /heatmap/initial:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: Initial H3 demand heatmap for Pilot viewport
+      parameters:
+        - in: query
+          name: categoryId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: cityId
+          schema: { type: string, default: hyderabad }
+        - in: query
+          name: neLat
+          schema: { type: number }
+        - in: query
+          name: neLng
+          schema: { type: number }
+        - in: query
+          name: swLat
+          schema: { type: number }
+        - in: query
+          name: swLng
+          schema: { type: number }
+      responses:
+        "200":
+          description: Heatmap cells with H3 polygons (no customer coordinates)
+  /pilot/dispatch/demand-heatmap:
+    post:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: Pilot-compat demand heatmap (existing Pilot app contract)
+      responses:
+        "200":
+          description: Aggregated hexagonal demand cells
+  /admin/heatmap/configuration:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: List heatmap configurations
+      responses:
+        "200":
+          description: Configuration rows
+    post:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: Create heatmap configuration (admin)
+      responses:
+        "201":
+          description: Created
+  /admin/heatmap/health:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: Heatmap health and Redis metrics
+      responses:
+        "200":
+          description: Health payload
+  /admin/heatmap/analytics:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: Heatmap snapshot analytics
+      responses:
+        "200":
+          description: Analytics payload
+
+  # ── Auto-completed from Express inventory (Customer / Pilot / Admin) ──
+  /admin/heatmap/configuration/{id}:
+    patch:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: PATCH /admin/heatmap/configuration/:id
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /admin/heatmap/recover:
+    post:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: POST /admin/heatmap/recover
+      responses:
+        "200":
+          description: OK
+  /admin/heatmap/zones:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: GET /admin/heatmap/zones
+      responses:
+        "200":
+          description: OK
+  /admin/pricing/surge/{policyId}:
+    patch:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: PATCH /admin/pricing/surge/:policyId
+      parameters:
+        - name: policyId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /admin/pricing/surge/{policyId}/disable:
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: POST /admin/pricing/surge/:policyId/disable
+      parameters:
+        - name: policyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /admin/pricing/surge/{policyId}/enable:
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: POST /admin/pricing/surge/:policyId/enable
+      parameters:
+        - name: policyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /admin/pricing/surge/{policyId}/preview:
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: POST /admin/pricing/surge/:policyId/preview
+      parameters:
+        - name: policyId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /admin/pricing/surge/{policyId}/publish:
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: POST /admin/pricing/surge/:policyId/publish
+      parameters:
+        - name: policyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /admin/pricing/surge/emergency-enable:
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: POST /admin/pricing/surge/emergency-enable
+      responses:
+        "200":
+          description: OK
+  /admin/rides/{rideId}:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: GET /admin/rides/:rideId
+      parameters:
+        - name: rideId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /heatmap/cells:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: GET /heatmap/cells
+      responses:
+        "200":
+          description: OK
+  /heatmap/cells/{h}3CellId:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: GET /heatmap/cells/:h3CellId
+      parameters:
+        - name: h
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /heatmap/configuration:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: GET /heatmap/configuration
+      responses:
+        "200":
+          description: OK
+  /heatmap/zones:
+    get:
+      tags: [Heatmap]
+      security: [{ bearerAuth: [] }]
+      summary: GET /heatmap/zones
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/availability:
+    get:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pilot/dispatch/availability
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/current-ride:
+    get:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pilot/dispatch/current-ride
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/location:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/dispatch/location
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/offers/accept:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/dispatch/offers/accept
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/offers/decline:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/dispatch/offers/decline
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/offers/pending:
+    get:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pilot/dispatch/offers/pending
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/offline:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/dispatch/offline
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/online:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/dispatch/online
+      responses:
+        "200":
+          description: OK
+  /pilot/dispatch/service-area:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/dispatch/service-area
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pilot/earnings:
+    get:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pilot/earnings
+      responses:
+        "200":
+          description: OK
+  /pilot/payouts:
+    get:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pilot/payouts
+      responses:
+        "200":
+          description: OK
+  /pilot/trips:
+    get:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pilot/trips
+      responses:
+        "200":
+          description: OK
+  /pilot/trips/{rideId}/arrive:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/trips/:rideId/arrive
+      parameters:
+        - name: rideId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /pilot/trips/{rideId}/cancel:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/trips/:rideId/cancel
+      parameters:
+        - name: rideId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pilot/trips/{rideId}/complete:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/trips/:rideId/complete
+      parameters:
+        - name: rideId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /pilot/trips/{rideId}/verify-otp:
+    post:
+      tags: [Pilots]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pilot/trips/:rideId/verify-otp
+      parameters:
+        - name: rideId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pricing/quotes/{quoteId}:
+    get:
+      tags: [Rides]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pricing/quotes/:quoteId
+      parameters:
+        - name: quoteId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /pricing/quotes/{quoteId}/accept:
+    post:
+      tags: [Rides]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pricing/quotes/:quoteId/accept
+      parameters:
+        - name: quoteId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pricing/quotes/{quoteId}/cancel:
+    post:
+      tags: [Rides]
+      security: [{ bearerAuth: [] }]
+      summary: POST /pricing/quotes/:quoteId/cancel
+      parameters:
+        - name: quoteId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /pricing/surge/current:
+    get:
+      tags: [Rides]
+      security: [{ bearerAuth: [] }]
+      summary: GET /pricing/surge/current
+      responses:
+        "200":
+          description: OK
+  /safety-assistance/call/webhook:
+    post:
+      tags: [Safety Assistance]
+      summary: POST /safety-assistance/call/webhook
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: OK
+  /service-categories:
+    get:
+      tags: [Rides]
+      summary: GET /service-categories
+      responses:
+        "200":
+          description: OK
+  /maps/routes/compute:
+    post:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Compute driving route (Routes API)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [origin, destination]
+              properties:
+                origin:
+                  type: object
+                  required: [lat, lng]
+                  properties: { lat: { type: number }, lng: { type: number } }
+                destination:
+                  type: object
+                  required: [lat, lng]
+                  properties: { lat: { type: number }, lng: { type: number } }
+      responses:
+        "200":
+          description: Route distance, duration, encoded polyline
+  /maps/routes/matrix:
+    post:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Compute route matrix (matching / ETA)
+      responses:
+        "200":
+          description: OK
+  /maps/places/autocomplete:
+    get:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Places Autocomplete (New)
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string }
+        - name: sessionToken
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Place suggestions
+  /maps/places/{placeId}:
+    get:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Place Details (New)
+      parameters:
+        - name: placeId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Place coordinates + address
+  /maps/geocode:
+    get:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Forward geocode
+      parameters:
+        - name: address
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /maps/reverse-geocode:
+    get:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Reverse geocode
+      parameters:
+        - name: lat
+          in: query
+          required: true
+          schema: { type: number }
+        - name: lng
+          in: query
+          required: true
+          schema: { type: number }
+      responses:
+        "200":
+          description: OK
+  /maps/ride/{rideId}/route:
+    get:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Authoritative ride route polyline
+      parameters:
+        - name: rideId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: OK
+  /maps/eta/estimate:
+    post:
+      tags: [Maps]
+      security: [{ bearerAuth: [] }]
+      summary: Traffic-aware ETA estimate
+      responses:
+        "200":
+          description: OK

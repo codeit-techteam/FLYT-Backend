@@ -1,12 +1,54 @@
-import { CancelledBy, RideStatus } from '@prisma/client';
+import {
+  CancelledBy,
+  PaymentMethod,
+  Prisma,
+  RideStatus,
+  SafetyAssistanceClosedReason,
+} from '@prisma/client';
 import { prisma } from '../../config/database';
 import { AppError } from '../../common/errors/AppError';
-import { canTransition } from '../../common/constants/ride';
+import {
+  ACTIVE_RIDE_STATUSES,
+  canTransition,
+  CUSTOMER_CANCELLABLE,
+  PILOT_CANCELLABLE,
+} from '../../common/constants/ride';
+import { RideEventType } from '../../common/constants/ride-events';
 import { generateRideNumber } from '../../common/utils/crypto';
 import { pricingService } from '../pricing/pricing.service';
 import { dispatchService } from '../dispatch/dispatch.service';
 import { getSocketGateway } from '../../config/socket';
+import { logger } from '../../config/logger';
 import type { ExperienceMode } from '@prisma/client';
+import { asStoredPassenger, type StoredRidePassenger } from '../modes/rideSubject';
+import { safetyAssistanceService } from '../safety-assistance/safety-assistance.service';
+import { rideStateService } from '../rides/ride-state.service';
+import { locationsService } from '../locations/locations.service';
+import { env } from '../../config/env';
+
+const rideDetailInclude = {
+  pilot: {
+    select: {
+      id: true,
+      firstName: true,
+      lastName: true,
+      gender: true,
+      ratingAvg: true,
+      avatarUrl: true,
+      user: { select: { phone: true } },
+    },
+  },
+  vehicle: true,
+  serviceCategory: true,
+  fareQuote: { include: { breakdown: true } },
+  cancellation: true,
+  payment: true,
+  commission: true,
+  rating: true,
+  tips: { where: { status: 'PAID' as const }, orderBy: { createdAt: 'desc' as const }, take: 5 },
+  offers: { orderBy: { createdAt: 'desc' as const }, take: 10 },
+  events: { orderBy: { createdAt: 'asc' as const } },
+} satisfies Prisma.RideInclude;
 
 export class BookingsService {
   async createQuote(
@@ -16,6 +58,7 @@ export class BookingsService {
       pickup: { lat: number; lng: number; address?: string };
       drop: { lat: number; lng: number; address?: string };
       mode?: ExperienceMode;
+      passenger?: StoredRidePassenger | null;
       idempotencyKey?: string;
     },
   ) {
@@ -25,19 +68,46 @@ export class BookingsService {
       pickup: input.pickup,
       drop: input.drop,
       mode: input.mode,
+      passenger: input.passenger,
       idempotencyKey: input.idempotencyKey,
+    });
+  }
+
+  async createRateCard(
+    customerId: string,
+    input: {
+      pickup: { lat: number; lng: number; address?: string };
+      drop: { lat: number; lng: number; address?: string };
+      mode?: ExperienceMode;
+      passenger?: StoredRidePassenger | null;
+      serviceCategoryCodes?: string[];
+    },
+  ) {
+    return pricingService.quoteRateCard({
+      customerId,
+      pickup: input.pickup,
+      drop: input.drop,
+      mode: input.mode,
+      passenger: input.passenger,
+      serviceCategoryCodes: input.serviceCategoryCodes,
     });
   }
 
   async createRide(
     customerId: string,
-    input: { quoteId: string; paymentMethod: 'RAZORPAY' | 'CASH'; idempotencyKey?: string },
+    input: {
+      quoteId: string;
+      paymentMethod: 'RAZORPAY' | 'CASH';
+      idempotencyKey?: string;
+      pickupAddress?: string;
+      dropAddress?: string;
+    },
   ) {
     if (input.idempotencyKey) {
       const existing = await prisma.ride.findUnique({
         where: { idempotencyKey: input.idempotencyKey },
       });
-      if (existing) return this.getRide(existing.id, customerId);
+      if (existing) return this.getRide(existing.id, customerId, 'customer');
     }
 
     const quote = await prisma.fareQuote.findUnique({
@@ -48,83 +118,239 @@ export class BookingsService {
     if (!quote || quote.customerId !== customerId) {
       throw AppError.notFound('Fare quote not found');
     }
-    if (quote.expiresAt < new Date()) {
-      throw AppError.badRequest('Fare quote has expired');
+    if (quote.status === 'CANCELLED' || quote.status === 'SUPERSEDED') {
+      throw AppError.badRequest('Fare quote is no longer valid');
     }
-    if (quote.ride) {
+    if (quote.status === 'ACCEPTED' || quote.ride) {
+      const prior = quote.ride;
+      const terminalStatuses: RideStatus[] = [
+        RideStatus.CANCELLED,
+        RideStatus.EXPIRED,
+        RideStatus.NO_PILOT_FOUND,
+        RideStatus.REJECTED,
+        RideStatus.COMPLETED,
+        RideStatus.PAYMENT_PENDING,
+        RideStatus.PAID,
+        RideStatus.SETTLED,
+      ];
+      // Quote is 1:1 with a ride — cancelled/finished rides cannot reuse it.
+      if (prior && terminalStatuses.includes(prior.status)) {
+        throw AppError.conflict(
+          'This fare was already used for a previous ride. Go back and get a new fare.',
+          'CONFLICT',
+        );
+      }
       throw AppError.conflict('Ride already created for this quote');
     }
+    if (quote.status === 'EXPIRED' || quote.expiresAt < new Date()) {
+      if (quote.status !== 'EXPIRED') {
+        await prisma.fareQuote.update({
+          where: { id: quote.id },
+          data: { status: 'EXPIRED' },
+        });
+      }
+      throw AppError.badRequest('Fare quote has expired — request a new fare');
+    }
 
-    // Ensure customer has no active ride
+    // Re-validate against the passenger frozen on the quote — not a new client claim.
+    const quotedPassenger = asStoredPassenger(quote.passenger);
+    if (quote.mode === 'SILVER' || quote.mode === 'SHE') {
+      const { modesService } = await import('../modes/modes.service');
+      const resolution = await modesService.resolveRideMode(customerId, quote.mode, quotedPassenger);
+      if (resolution.effectiveMode !== quote.mode) {
+        throw new AppError(
+          'You are no longer eligible for this ride mode. Request a new fare.',
+          403,
+          'ELIGIBILITY_DENIED',
+        );
+      }
+    }
+
     const active = await prisma.ride.findFirst({
       where: {
         customerId,
-        status: {
-          in: [
-            RideStatus.REQUESTED,
-            RideStatus.SEARCHING,
-            RideStatus.OFFERED,
-            RideStatus.ACCEPTED,
-            RideStatus.ARRIVED,
-            RideStatus.IN_PROGRESS,
-          ],
-        },
+        status: { in: ACTIVE_RIDE_STATUSES },
       },
     });
     if (active) {
       throw AppError.conflict('Customer already has an active ride');
     }
 
-    const ride = await prisma.$transaction(async (tx) => {
-      const created = await tx.ride.create({
-        data: {
-          rideNumber: generateRideNumber(),
-          customerId,
-          serviceCategoryId: quote.serviceCategoryId,
-          fareQuoteId: quote.id,
-          status: RideStatus.REQUESTED,
-          mode: quote.mode,
-          pickupLat: quote.pickupLat,
-          pickupLng: quote.pickupLng,
-          dropLat: quote.dropLat,
-          dropLng: quote.dropLng,
-          distanceKm: quote.distanceKm,
-          durationMinutes: quote.durationMinutes,
-          estimatedFare: quote.estimatedFare,
-          idempotencyKey: input.idempotencyKey,
-        },
-      });
+    let ride;
+    try {
+      ride = await prisma.$transaction(async (tx) => {
+        const consumed = await tx.fareQuote.updateMany({
+          where: {
+            id: quote.id,
+            status: 'ACTIVE',
+            expiresAt: { gt: new Date() },
+          },
+          data: {
+            status: 'ACCEPTED',
+            acceptedAt: new Date(),
+          },
+        });
+        if (consumed.count !== 1) {
+          throw AppError.conflict('Fare quote was already consumed or expired');
+        }
 
-      await tx.rideEvent.create({
-        data: {
-          rideId: created.id,
-          type: 'RIDE_CREATED',
-          actorType: 'customer',
-          actorId: customerId,
-          payload: { paymentMethod: input.paymentMethod },
-        },
-      });
+        const created = await tx.ride.create({
+          data: {
+            rideNumber: generateRideNumber(),
+            customerId,
+            serviceCategoryId: quote.serviceCategoryId,
+            fareQuoteId: quote.id,
+            status: RideStatus.REQUESTED,
+            mode: quote.mode,
+            paymentMethod: input.paymentMethod as PaymentMethod,
+            pickupAddress: input.pickupAddress?.trim() || null,
+            dropAddress: input.dropAddress?.trim() || null,
+            pickupLat: quote.pickupLat,
+            pickupLng: quote.pickupLng,
+            dropLat: quote.dropLat,
+            dropLng: quote.dropLng,
+            distanceKm: quote.distanceKm,
+            durationMinutes: quote.durationMinutes,
+            estimatedFare: quote.estimatedFare,
+            idempotencyKey: input.idempotencyKey,
+            statusVersion: 0,
+            ...(quotedPassenger
+              ? { passenger: JSON.parse(JSON.stringify(quotedPassenger)) as Prisma.InputJsonValue }
+              : {}),
+          },
+        });
 
-      return created;
-    });
+        await tx.rideEvent.create({
+          data: {
+            rideId: created.id,
+            type: RideEventType.RIDE_CREATED,
+            actorType: 'customer',
+            actorId: customerId,
+            fromStatus: null,
+            toStatus: RideStatus.REQUESTED,
+            payload: {
+              paymentMethod: input.paymentMethod,
+              lockedFare: Number(quote.estimatedFare),
+              surgeMultiplier: quote.breakdown
+                ? Number(quote.breakdown.surgeMultiplier)
+                : 1,
+              surgePolicyVersion: quote.surgePolicyVersion,
+            },
+          },
+        });
+
+        return created;
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002' &&
+        input.idempotencyKey
+      ) {
+        const existing = await prisma.ride.findUnique({
+          where: { idempotencyKey: input.idempotencyKey },
+        });
+        if (existing) return this.getRide(existing.id, customerId, 'customer');
+      }
+      throw error;
+    }
 
     getSocketGateway()?.emitToCustomer(customerId, 'customer:ride:created', {
       rideId: ride.id,
       rideNumber: ride.rideNumber,
       status: ride.status,
+      statusVersion: ride.statusVersion,
     });
 
-    // Kick off matching asynchronously
     setImmediate(() => {
-      void dispatchService.startDispatch(ride.id).catch(() => undefined);
+      void import('../heatmap/services/heatmap-demand.service')
+        .then(({ heatmapDemandService }) =>
+          heatmapDemandService.onRideStatusChange({
+            rideId: ride.id,
+            status: RideStatus.REQUESTED,
+            pickupLat: Number(ride.pickupLat),
+            pickupLng: Number(ride.pickupLng),
+            categoryId: ride.serviceCategoryId,
+            zoneId: ride.zoneId,
+          }),
+        )
+        .catch(() => undefined);
     });
 
-    return this.getRide(ride.id, customerId);
+    logger.info(
+      {
+        event: 'RIDE_CREATED',
+        rideId: ride.id,
+        customerId,
+        serviceCategoryId: ride.serviceCategoryId,
+        status: ride.status,
+      },
+      'Ride created — triggering dispatch',
+    );
+
+    setImmediate(() => {
+      void dispatchService.startDispatch(ride.id).catch((error) => {
+        logger.error(
+          { err: error, event: 'DISPATCH_TRIGGER_FAILED', rideId: ride.id, customerId },
+          'Failed to start dispatch after ride creation',
+        );
+      });
+    });
+
+    return this.getRide(ride.id, customerId, 'customer');
   }
 
-  async getRide(rideId: string, requesterId?: string, role?: 'customer' | 'pilot' | 'admin') {
-    const ride = await prisma.ride.findUnique({
-      where: { id: rideId },
+  async getActiveRide(customerId: string) {
+    const ride = await prisma.ride.findFirst({
+      where: {
+        customerId,
+        status: { in: ACTIVE_RIDE_STATUSES },
+      },
+      include: rideDetailInclude,
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!ride) return null;
+    return rideStateService.sanitizeRide(ride as unknown as Record<string, unknown>);
+  }
+
+  async listCustomerRides(
+    customerId: string,
+    opts: {
+      cursor?: string;
+      limit?: number;
+      status?: RideStatus;
+      statusGroup?: 'all' | 'completed' | 'cancelled';
+    } = {},
+  ) {
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 50);
+
+    const COMPLETED_GROUP: RideStatus[] = [
+      RideStatus.COMPLETED,
+      RideStatus.PAYMENT_PENDING,
+      RideStatus.PAID,
+      RideStatus.SETTLED,
+    ];
+    const CANCELLED_GROUP: RideStatus[] = [
+      RideStatus.CANCELLED,
+      RideStatus.EXPIRED,
+      RideStatus.NO_PILOT_FOUND,
+      RideStatus.REJECTED,
+    ];
+
+    let statusFilter: Prisma.RideWhereInput = {};
+    if (opts.status) {
+      statusFilter = { status: opts.status };
+    } else if (opts.statusGroup === 'completed') {
+      statusFilter = { status: { in: COMPLETED_GROUP } };
+    } else if (opts.statusGroup === 'cancelled') {
+      statusFilter = { status: { in: CANCELLED_GROUP } };
+    }
+
+    const rides = await prisma.ride.findMany({
+      where: {
+        customerId,
+        ...statusFilter,
+      },
       include: {
         pilot: {
           select: {
@@ -133,7 +359,6 @@ export class BookingsService {
             lastName: true,
             ratingAvg: true,
             avatarUrl: true,
-            user: { select: { phone: true } },
           },
         },
         vehicle: true,
@@ -141,22 +366,198 @@ export class BookingsService {
         fareQuote: { include: { breakdown: true } },
         cancellation: true,
         payment: true,
-        commission: true,
-        offers: { orderBy: { createdAt: 'desc' }, take: 10 },
-        events: { orderBy: { createdAt: 'asc' } },
+        rating: true,
+        tips: { where: { status: 'PAID' }, orderBy: { createdAt: 'desc' }, take: 1 },
       },
+      orderBy: { createdAt: 'desc' },
+      take: limit + 1,
+      ...(opts.cursor
+        ? { cursor: { id: opts.cursor }, skip: 1 }
+        : {}),
     });
 
-    if (!ride) throw AppError.notFound('Ride not found');
+    const hasMore = rides.length > limit;
+    const items = hasMore ? rides.slice(0, limit) : rides;
+    return {
+      items: items.map((r) =>
+        rideStateService.sanitizeRide(r as unknown as Record<string, unknown>),
+      ),
+      nextCursor: hasMore ? items[items.length - 1]?.id : null,
+    };
+  }
 
+  async getRideStatus(rideId: string, requesterId?: string, role?: 'customer' | 'pilot' | 'admin') {
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      select: {
+        id: true,
+        status: true,
+        statusVersion: true,
+        updatedAt: true,
+        customerId: true,
+        pilotId: true,
+        completedAt: true,
+        cancelledAt: true,
+        finalFare: true,
+      },
+    });
+    if (!ride) throw AppError.notFound('Ride not found');
+    this.assertRideAccess(ride, requesterId, role);
+    return {
+      rideId: ride.id,
+      status: ride.status,
+      statusVersion: ride.statusVersion,
+      updatedAt: ride.updatedAt,
+      completedAt: ride.completedAt,
+      cancelledAt: ride.cancelledAt,
+      finalFare: ride.finalFare != null ? Number(ride.finalFare) : null,
+    };
+  }
+
+  async getRideEvents(
+    rideId: string,
+    requesterId?: string,
+    role?: 'customer' | 'pilot' | 'admin',
+  ) {
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      select: { id: true, customerId: true, pilotId: true },
+    });
+    if (!ride) throw AppError.notFound('Ride not found');
+    this.assertRideAccess(ride, requesterId, role);
+
+    const events = await prisma.rideEvent.findMany({
+      where: { rideId },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        type: true,
+        actorType: true,
+        fromStatus: true,
+        toStatus: true,
+        payload: true,
+        createdAt: true,
+      },
+    });
+    return { rideId, events };
+  }
+
+  /**
+   * Latest assigned Pilot GPS for a ride the caller owns.
+   * Redis is the live fix; PostgreSQL is the fallback. No location is invented.
+   */
+  async getAssignedPilotLocation(
+    rideId: string,
+    requesterId?: string,
+    role?: 'customer' | 'pilot' | 'admin',
+  ) {
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      select: { id: true, customerId: true, pilotId: true, status: true },
+    });
+    if (!ride) throw AppError.notFound('Ride not found');
+    if (role !== 'admin') this.assertRideAccess(ride, requesterId, role);
     if (role === 'customer' && ride.customerId !== requesterId) {
       throw AppError.forbidden();
     }
-    if (role === 'pilot' && ride.pilotId !== requesterId) {
-      throw AppError.forbidden();
+
+    if (!ride.pilotId) {
+      return {
+        rideId: ride.id,
+        pilotId: null,
+        state: 'NOT_ASSIGNED' as const,
+        location: null,
+      };
     }
 
-    return ride;
+    const fix = await locationsService.readLatestPilotFix(ride.pilotId);
+    if (!fix) {
+      return {
+        rideId: ride.id,
+        pilotId: ride.pilotId,
+        state: 'GPS_UNAVAILABLE' as const,
+        location: null,
+      };
+    }
+
+    const ageMs = Date.now() - Date.parse(fix.recordedAt);
+    const stale = !Number.isFinite(ageMs) || ageMs > env().LOCATION_STALE_SECONDS * 1000;
+    return {
+      rideId: ride.id,
+      pilotId: ride.pilotId,
+      state: stale ? ('STALE' as const) : ('LIVE' as const),
+      location: {
+        latitude: fix.lat,
+        longitude: fix.lng,
+        heading: fix.heading ?? null,
+        speedMps: fix.speedMps ?? null,
+        accuracyM: fix.accuracyM ?? null,
+        recordedAt: fix.recordedAt,
+        status: fix.status ?? (stale ? 'STATIONARY' : 'MOVING'),
+      },
+    };
+  }
+
+  async getRide(rideId: string, requesterId?: string, role?: 'customer' | 'pilot' | 'admin') {
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      include: rideDetailInclude,
+    });
+
+    if (!ride) throw AppError.notFound('Ride not found');
+    this.assertRideAccess(ride, requesterId, role);
+    const enriched = await this.enrichRideAddresses(ride);
+    return rideStateService.sanitizeRide(enriched as unknown as Record<string, unknown>);
+  }
+
+  /**
+   * Lazily reverse-geocode missing pickup/drop labels and persist them for history UI.
+   * Failures are ignored so ride detail still returns.
+   */
+  private async enrichRideAddresses<T extends {
+    id: string;
+    pickupAddress: string | null;
+    dropAddress: string | null;
+    pickupLat: Prisma.Decimal | number;
+    pickupLng: Prisma.Decimal | number;
+    dropLat: Prisma.Decimal | number;
+    dropLng: Prisma.Decimal | number;
+  }>(ride: T): Promise<T> {
+    if (ride.pickupAddress && ride.dropAddress) return ride;
+
+    try {
+      const { mapsService } = await import('../maps/services/maps.service');
+      const data: { pickupAddress?: string; dropAddress?: string } = {};
+
+      if (!ride.pickupAddress) {
+        const reverse = await mapsService.reverseGeocode(
+          Number(ride.pickupLat),
+          Number(ride.pickupLng),
+        );
+        const label =
+          reverse.formattedAddress ||
+          [reverse.locality, reverse.city].filter(Boolean).join(', ');
+        if (label) data.pickupAddress = String(label).slice(0, 500);
+      }
+
+      if (!ride.dropAddress) {
+        const reverse = await mapsService.reverseGeocode(
+          Number(ride.dropLat),
+          Number(ride.dropLng),
+        );
+        const label =
+          reverse.formattedAddress ||
+          [reverse.locality, reverse.city].filter(Boolean).join(', ');
+        if (label) data.dropAddress = String(label).slice(0, 500);
+      }
+
+      if (!Object.keys(data).length) return ride;
+
+      await prisma.ride.update({ where: { id: ride.id }, data });
+      return { ...ride, ...data };
+    } catch {
+      return ride;
+    }
   }
 
   async cancelRide(
@@ -164,7 +565,10 @@ export class BookingsService {
     actor: { customerId?: string; pilotId?: string; adminId?: string },
     reason?: { reasonCode?: string; reasonText?: string },
   ) {
-    const ride = await prisma.ride.findUnique({ where: { id: rideId } });
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      include: { cancellation: true },
+    });
     if (!ride) throw AppError.notFound('Ride not found');
 
     if (actor.customerId && ride.customerId !== actor.customerId) {
@@ -172,6 +576,11 @@ export class BookingsService {
     }
     if (actor.pilotId && ride.pilotId !== actor.pilotId) {
       throw AppError.forbidden();
+    }
+
+    // Idempotent: already cancelled
+    if (ride.status === RideStatus.CANCELLED) {
+      return this.getRide(rideId);
     }
 
     if (!canTransition(ride.status, RideStatus.CANCELLED)) {
@@ -188,20 +597,61 @@ export class BookingsService {
         ? CancelledBy.PILOT
         : CancelledBy.CUSTOMER;
 
+    if (cancelledBy === CancelledBy.CUSTOMER && !CUSTOMER_CANCELLABLE.includes(ride.status)) {
+      throw new AppError(
+        'Customers cannot cancel after the trip has started',
+        409,
+        'INVALID_STATE_TRANSITION',
+      );
+    }
+    if (cancelledBy === CancelledBy.PILOT && !PILOT_CANCELLABLE.includes(ride.status)) {
+      throw new AppError(
+        'Pilot cannot cancel in the current ride status',
+        409,
+        'INVALID_STATE_TRANSITION',
+      );
+    }
+
+    const statusAtCancel = ride.status;
+
     await prisma.$transaction(async (tx) => {
-      await tx.ride.update({
-        where: { id: rideId },
-        data: { status: RideStatus.CANCELLED, cancelledAt: new Date() },
+      const result = await rideStateService.transitionInTx(tx, {
+        rideId,
+        to: RideStatus.CANCELLED,
+        actor: {
+          type:
+            cancelledBy === CancelledBy.ADMIN
+              ? 'admin'
+              : cancelledBy === CancelledBy.PILOT
+                ? 'pilot'
+                : 'customer',
+          id: actor.adminId ?? actor.pilotId ?? actor.customerId,
+        },
+        eventType: RideEventType.RIDE_CANCELLED,
+        payload: { ...reason, statusAtCancel, cancelledBy },
+        data: {
+          startOtpHash: null,
+          startOtpExpiresAt: null,
+          startOtpAttempts: 0,
+        },
+        idempotent: true,
+        silent: true,
       });
 
-      await tx.rideCancellation.create({
-        data: {
-          rideId,
-          cancelledBy,
-          reasonCode: reason?.reasonCode,
-          reasonText: reason?.reasonText,
-        },
-      });
+      if (!result.alreadyAtTarget || !ride.cancellation) {
+        await tx.rideCancellation.upsert({
+          where: { rideId },
+          create: {
+            rideId,
+            cancelledBy,
+            statusAtCancel,
+            reasonCode: reason?.reasonCode,
+            reasonText: reason?.reasonText,
+            feeAmount: 0,
+          },
+          update: {},
+        });
+      }
 
       await tx.rideOffer.updateMany({
         where: { rideId, status: 'PENDING' },
@@ -209,30 +659,68 @@ export class BookingsService {
       });
 
       if (ride.pilotId) {
-        await tx.pilotAvailability.update({
+        await tx.pilotAvailability.updateMany({
           where: { pilotId: ride.pilotId },
           data: { status: 'ONLINE' },
         });
       }
-
-      await tx.rideEvent.create({
-        data: {
-          rideId,
-          type: 'RIDE_CANCELLED',
-          actorType: cancelledBy.toLowerCase(),
-          payload: reason,
-        },
-      });
     });
 
-    const gateway = getSocketGateway();
-    gateway?.emitToCustomer(ride.customerId, 'customer:ride:cancelled', { rideId });
-    if (ride.pilotId) {
-      gateway?.emitToPilot(ride.pilotId, 'pilot:ride:cancelled', { rideId });
-    }
-    gateway?.emitToAdmin('admin:ride:update', { rideId, status: RideStatus.CANCELLED });
+    const cancelled = await prisma.ride.findUniqueOrThrow({ where: { id: rideId } });
+    rideStateService.emitLifecycle(cancelled, statusAtCancel, {
+      to: RideStatus.CANCELLED,
+      payload: { ...reason, cancelledBy },
+    });
+
+    // Clear OTP cache
+    void import('../trips/trips.service')
+      .then(({ tripsService }) => tripsService.clearPickupOtpCache(rideId))
+      .catch(() => undefined);
+
+    setImmediate(() => {
+      void import('../heatmap/services/heatmap-demand.service')
+        .then(({ heatmapDemandService }) =>
+          heatmapDemandService.onRideStatusChange({
+            rideId,
+            status: RideStatus.CANCELLED,
+            pickupLat: Number(ride.pickupLat),
+            pickupLng: Number(ride.pickupLng),
+            categoryId: ride.serviceCategoryId,
+            zoneId: ride.zoneId,
+          }),
+        )
+        .catch(() => undefined);
+      if (ride.pilotId) {
+        void import('../heatmap/services/heatmap-supply.service')
+          .then(({ heatmapSupplyService }) =>
+            heatmapSupplyService.onPilotAvailabilityChange({
+              pilotId: ride.pilotId!,
+              status: 'ONLINE',
+            }),
+          )
+          .catch(() => undefined);
+      }
+    });
+
+    await safetyAssistanceService.closeSessionsForRide(
+      rideId,
+      SafetyAssistanceClosedReason.RIDE_CANCELLED,
+    );
 
     return this.getRide(rideId);
+  }
+
+  private assertRideAccess(
+    ride: { customerId: string; pilotId: string | null },
+    requesterId?: string,
+    role?: 'customer' | 'pilot' | 'admin',
+  ): void {
+    if (role === 'customer' && ride.customerId !== requesterId) {
+      throw AppError.forbidden();
+    }
+    if (role === 'pilot' && ride.pilotId !== requesterId) {
+      throw AppError.forbidden();
+    }
   }
 }
 

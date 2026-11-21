@@ -3,8 +3,14 @@ import { env } from '../../config/env';
 import { getMapsProvider } from '../../infrastructure/maps';
 import { locationsService, type NearbyPilotRow } from '../locations/locations.service';
 import type { SheFallbackPolicy } from '@prisma/client';
-import { AppError } from '../../common/errors/AppError';
 import { logger } from '../../config/logger';
+import { prisma } from '../../config/database';
+import { compatiblePilotCodesForRequest } from './vehicleCategoryCompatibility';
+import {
+  matchingRadiusMetersForMode,
+  matchingWeightsForMode,
+  rideIsSilverMode,
+} from './silverDispatch';
 
 export interface MatchCandidate {
   pilotId: string;
@@ -17,6 +23,7 @@ export interface MatchCandidate {
     eligibility: number;
     availability: number;
     quality: number;
+    freshness: number;
   };
   sheEligible: boolean;
   ratingAvg: number;
@@ -26,8 +33,9 @@ export interface MatchCandidate {
 
 export class MatchingService {
   /**
-   * Score = 0.40E + 0.20D + 0.15R + 0.15A + 0.10Q (weights configurable).
    * Mandatory eligibility is a hard filter before ranking.
+   * Standard/She: env MATCHING_WEIGHT_* (default 0.40E + 0.20D + …).
+   * Silver: ETA-first weights (default 0.50E + 0.20D + 0.15A + 0.10Q + 0.05F).
    */
   async findCandidates(input: {
     pickup: { lat: number; lng: number };
@@ -36,25 +44,95 @@ export class MatchingService {
     sheFallbackPolicy: SheFallbackPolicy;
     vehicleCategoryId?: string;
   }): Promise<MatchCandidate[]> {
-    let requireShe = input.sheRulesApply;
+    const requireShe = input.sheRulesApply;
+    const radiusMeters = matchingRadiusMetersForMode(input.mode);
+
+    const vehicleCategoryIds = await this.resolveCompatibleCategoryIds(input.vehicleCategoryId);
+
+    logger.info(
+      {
+        event: 'PILOT_SEARCH_STARTED',
+        rideMode: input.mode,
+        pickup: input.pickup,
+        requireShe,
+        silverMode: rideIsSilverMode(input.mode),
+        radiusMeters,
+        requestedVehicleCategoryId: input.vehicleCategoryId ?? null,
+        compatibleVehicleCategoryIds: vehicleCategoryIds,
+      },
+      'Matching search started',
+    );
 
     let nearby = await locationsService.findNearbyPilots({
       latitude: input.pickup.lat,
       longitude: input.pickup.lng,
+      radiusMeters,
       requireSheEligible: requireShe,
-      vehicleCategoryId: input.vehicleCategoryId,
+      vehicleCategoryIds,
     });
 
     if (requireShe && nearby.length === 0) {
-      nearby = await this.applySheFallback(input, nearby);
+      nearby = await this.applySheFallback(input, nearby, vehicleCategoryIds);
     }
 
     if (nearby.length === 0) {
+      logger.info(
+        {
+          event: 'ELIGIBLE_PILOTS_FOUND',
+          rideMode: input.mode,
+          requireShe,
+          candidateCount: 0,
+          eligibleCandidateCount: 0,
+          requestedVehicleCategoryId: input.vehicleCategoryId ?? null,
+          compatibleVehicleCategoryIds: vehicleCategoryIds,
+        },
+        'No eligible pilots nearby',
+      );
       return [];
     }
 
-    const scored = await this.scoreCandidates(nearby, input.pickup, requireShe);
-    return scored.sort((a, b) => b.score - a.score);
+    // Eligibility already applied as a hard SQL filter — rank only eligible pilots.
+    const scored = await this.scoreCandidates(nearby, input.pickup, input.mode);
+    const ranked = scored.sort((a, b) => b.score - a.score);
+    logger.info(
+      {
+        event: 'ELIGIBLE_PILOTS_FOUND',
+        rideMode: input.mode,
+        requireShe,
+        silverMode: rideIsSilverMode(input.mode),
+        candidateCount: nearby.length,
+        eligibleCandidateCount: ranked.length,
+        topPilotId: ranked[0]?.pilotId,
+        topDistanceM: ranked[0]?.distanceM,
+        topEtaSeconds: ranked[0]?.etaSeconds,
+      },
+      'Eligible pilots ranked',
+    );
+    return ranked;
+  }
+
+  /**
+   * Expand a requested vehicle category UUID into the set of pilot vehicle
+   * category UUIDs that may fulfill it (exact + CAB umbrella compatibility).
+   */
+  async resolveCompatibleCategoryIds(requestedCategoryId?: string): Promise<string[] | undefined> {
+    if (!requestedCategoryId) return undefined;
+
+    const requested = await prisma.vehicleCategory.findUnique({
+      where: { id: requestedCategoryId },
+      select: { id: true, code: true },
+    });
+    if (!requested) return [requestedCategoryId];
+
+    const codes = compatiblePilotCodesForRequest(requested.code);
+    const rows = await prisma.vehicleCategory.findMany({
+      where: { code: { in: codes } },
+      select: { id: true, code: true },
+    });
+
+    const ids = rows.map((r) => r.id);
+    if (!ids.includes(requestedCategoryId)) ids.push(requestedCategoryId);
+    return ids;
   }
 
   private async applySheFallback(
@@ -64,41 +142,48 @@ export class MatchingService {
       vehicleCategoryId?: string;
     },
     current: NearbyPilotRow[],
+    vehicleCategoryIds?: string[],
   ): Promise<NearbyPilotRow[]> {
     switch (input.sheFallbackPolicy) {
       case 'EXPAND_TO_STANDARD':
-        logger.info('She Mode fallback: expanding to standard pilots');
-        return locationsService.findNearbyPilots({
-          latitude: input.pickup.lat,
-          longitude: input.pickup.lng,
-          requireSheEligible: false,
-          vehicleCategoryId: input.vehicleCategoryId,
-        });
+        // Production She Mode must never silently offer to male/ineligible pilots.
+        logger.warn(
+          {
+            event: 'SHE_FALLBACK_BLOCKED',
+            policy: 'EXPAND_TO_STANDARD',
+            reason: 'She Mode hard filter forbids non-female fallback',
+          },
+          'She Mode fallback to standard pilots blocked',
+        );
+        return current;
       case 'WAIT_LONGER':
-        // Caller/dispatch will retry with same filters — return empty for now
+        logger.info(
+          { event: 'SHE_FALLBACK_WAIT', policy: 'WAIT_LONGER' },
+          'She Mode waiting for eligible female pilots',
+        );
         return current;
       case 'FAIL_WITH_MESSAGE':
       default:
-        throw new AppError(
+        logger.info(
+          {
+            event: 'NO_PILOT_FOUND',
+            reason: 'NO_SHE_ELIGIBLE_PILOTS',
+            policy: input.sheFallbackPolicy,
+          },
           'No eligible She Mode pilots available nearby',
-          404,
-          'NO_PILOT_FOUND',
         );
+        return [];
     }
   }
 
   private async scoreCandidates(
     nearby: NearbyPilotRow[],
     pickup: { lat: number; lng: number },
-    requireShe: boolean,
+    mode: ExperienceMode,
   ): Promise<MatchCandidate[]> {
-    const w = {
-      e: env().MATCHING_WEIGHT_ETA,
-      d: env().MATCHING_WEIGHT_DISTANCE,
-      r: env().MATCHING_WEIGHT_ELIGIBILITY,
-      a: env().MATCHING_WEIGHT_AVAILABILITY,
-      q: env().MATCHING_WEIGHT_QUALITY,
-    };
+    const w = matchingWeightsForMode(mode);
+    const staleSeconds = env().LOCATION_STALE_SECONDS;
+    const now = Date.now();
 
     const maxDistance = Math.max(...nearby.map((n) => Number(n.distance_m)), 1);
     const maps = getMapsProvider();
@@ -106,21 +191,51 @@ export class MatchingService {
     const candidates: MatchCandidate[] = [];
 
     for (const row of nearby) {
-      const route = await maps.getRoute(pickup, {
+      const pilotPoint = {
         lat: Number(row.latitude),
         lng: Number(row.longitude),
-      });
-
-      const etaSeconds = route.durationSeconds;
+      };
+      let etaSeconds: number;
+      try {
+        // Prefer road/traffic-aware Routes API via the configured maps provider.
+        const route = await maps.getRoute(pickup, pilotPoint);
+        etaSeconds = route.durationSeconds;
+      } catch (error) {
+        // Never abort matching because Maps is briefly unavailable — use haversine ETA.
+        const distanceM = Number(row.distance_m);
+        etaSeconds = Math.max(60, Math.round((distanceM / 1000 / 25) * 3600));
+        logger.warn(
+          {
+            event: 'MATCHING_ETA_FALLBACK',
+            pilotId: row.pilot_id,
+            distanceM,
+            etaSeconds,
+            err: error instanceof Error ? error.message : String(error),
+          },
+          'Maps route failed; using haversine ETA fallback',
+        );
+      }
       const maxEta = 1800; // 30 min cap for normalization
 
       const E = 1 - Math.min(etaSeconds, maxEta) / maxEta;
       const D = 1 - Number(row.distance_m) / maxDistance;
-      const R = requireShe ? (row.she_eligible ? 1 : 0) : 1;
+      // Eligibility is a hard filter upstream — never a soft ranking term.
+      const R = 1;
       const A = 1; // already filtered to online + free
       const Q = Math.min(Number(row.rating_avg) / 5, 1);
+      const ageSec = Math.max(
+        0,
+        Math.round((now - new Date(row.recorded_at).getTime()) / 1000),
+      );
+      const F = 1 - Math.min(ageSec, staleSeconds) / Math.max(staleSeconds, 1);
 
-      const score = w.e * E + w.d * D + w.r * R + w.a * A + w.q * Q;
+      const score =
+        w.eta * E +
+        w.distance * D +
+        w.eligibility * R +
+        w.availability * A +
+        w.quality * Q +
+        w.freshness * F;
 
       candidates.push({
         pilotId: row.pilot_id,
@@ -133,6 +248,7 @@ export class MatchingService {
           eligibility: R,
           availability: A,
           quality: Number(Q.toFixed(4)),
+          freshness: Number(F.toFixed(4)),
         },
         sheEligible: row.she_eligible,
         ratingAvg: Number(row.rating_avg),

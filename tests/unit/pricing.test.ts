@@ -41,6 +41,7 @@ describe('PricingService.calculate', () => {
     expect(result.baseFare).toBe(25);
     expect(result.distanceCharge).toBe(80);
     expect(result.timeCharge).toBe(30);
+    expect(result.normalFare).toBe(135);
     expect(result.total).toBe(135);
     expect(result.discountAmount).toBe(0);
   });
@@ -92,5 +93,23 @@ describe('PricingService.calculate', () => {
     expect(result.subtotal).toBe(202.5);
     expect(result.discountAmount).toBe(20.25);
     expect(result.total).toBe(182.25);
+  });
+
+  it('records She Mode zero-surge when surge is suppressed', () => {
+    const result = service.calculate({
+      pricing: basePricing,
+      distanceKm: 10,
+      durationMinutes: 20,
+      waitingMinutes: 0,
+      extras: 0,
+      silverEligible: false,
+      surgeMultiplier: 1,
+      zeroSurgeApplied: true,
+    });
+
+    expect(result.surgeMultiplier).toBe(1);
+    expect(result.surgeAdjustment).toBe(0);
+    expect(result.zeroSurgeApplied).toBe(true);
+    expect(result.total).toBe(135);
   });
 });

@@ -127,19 +127,21 @@ export class PaymentsService {
         },
       });
 
-      await tx.ride.update({
-        where: { id: payment.rideId },
-        data: { status: RideStatus.PAID },
-      });
-
-      await tx.rideEvent.create({
-        data: {
+      const { rideStateService } = await import('../rides/ride-state.service');
+      const { canTransition } = await import('../../common/constants/ride');
+      const current = payment.ride.status;
+      if (current !== RideStatus.PAID && canTransition(current, RideStatus.PAID)) {
+        await rideStateService.transitionInTx(tx, {
           rideId: payment.rideId,
-          type: 'PAYMENT_CAPTURED',
-          actorType: 'system',
+          to: RideStatus.PAID,
+          allowFrom: [current],
+          actor: { type: 'system' },
+          eventType: 'PAYMENT_CAPTURED',
           payload: { paymentId, providerPaymentId },
-        },
-      });
+          idempotent: true,
+          silent: true,
+        });
+      }
 
       return p;
     });

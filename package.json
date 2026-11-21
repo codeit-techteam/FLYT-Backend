@@ -22,6 +22,7 @@
     "prisma:studio": "prisma studio",
     "db:setup": "prisma migrate deploy && tsx scripts/enable-postgis.ts && tsx prisma/seed.ts",
     "postgis:enable": "tsx scripts/enable-postgis.ts",
+    "dev:seed-she-pilot": "tsx scripts/dev-seed-she-pilot-anjali.ts",
     "openapi:validate": "swagger-cli validate openapi.yaml"
   },
   "prisma": {
@@ -33,12 +34,14 @@
   "dependencies": {
     "@prisma/client": "^6.5.0",
     "@socket.io/redis-adapter": "^8.3.0",
+    "@socket.io/redis-emitter": "^5.1.0",
     "argon2": "^0.41.1",
     "bullmq": "^5.41.0",
     "compression": "^1.8.0",
     "cors": "^2.8.5",
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
+    "h3-js": "^4.5.0",
     "helmet": "^8.0.0",
     "ioredis": "^5.5.0",
     "jsonwebtoken": "^9.0.2",

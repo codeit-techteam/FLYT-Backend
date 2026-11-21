@@ -93,6 +93,42 @@ enum RideStatus {
   NO_PILOT_FOUND
 }
 
+enum FareQuoteStatus {
+  CREATED
+  ACTIVE
+  EXPIRED
+  ACCEPTED
+  CANCELLED
+  SUPERSEDED
+}
+
+enum SurgeEligibilityStatus {
+  ELIGIBLE
+  INELIGIBLE
+  DEGRADED
+  UNMET_DEMAND
+  DISABLED
+  EXCLUDED
+}
+
+enum SurgeMultiplierSource {
+  DEMAND
+  MANUAL
+  FALLBACK
+  NONE
+}
+
+enum PricingAuditAction {
+  CREATED
+  UPDATED
+  ENABLED
+  DISABLED
+  PUBLISHED
+  EMERGENCY_DISABLED
+  PREVIEWED
+  APPROVED
+}
+
 enum RideOfferStatus {
   PENDING
   ACCEPTED
@@ -160,9 +196,134 @@ enum NotificationChannel {
 
 enum SosStatus {
   OPEN
+  TRIGGERED
+  INCIDENT_CREATED
+  CONTACTS_NOTIFIED
+  ADMIN_ALERTED
+  RESPONDER_SEARCHING
+  RESPONDER_OFFERED
+  RESPONDER_ACCEPTED
+  RESPONDER_EN_ROUTE
+  RESPONDER_ARRIVED
+  ASSISTANCE_ACTIVE
+  EMERGENCY_HANDOVER
   ACKNOWLEDGED
+  NO_LOCATION
+  NO_RESPONDER_AVAILABLE
   RESOLVED
+  CLOSED
+  CANCELLED
   FALSE_ALARM
+  FALSE_ALARM_REVIEW
+  FAILED
+}
+
+enum SosTriggeredByRole {
+  CUSTOMER
+  PILOT
+  ADMIN
+  SYSTEM
+}
+
+enum SosIncidentType {
+  CUSTOMER_SOS
+  PILOT_SOS
+  ASSISTANCE_ESCALATION
+  MANUAL_ADMIN
+}
+
+enum SosSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum SosOfferStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
+enum SosAssignmentStatus {
+  ASSIGNED
+  EN_ROUTE
+  ARRIVED
+  ASSISTANCE_ACTIVE
+  COMPLETED
+  CANCELLED
+  REASSIGNED
+}
+
+enum SosVerificationStatus {
+  UNVERIFIED
+  PENDING_REVIEW
+  VERIFIED
+  REJECTED
+}
+
+enum SosNotificationType {
+  SOS_TRIGGERED
+  CONTACT_ALERT
+  ADMIN_ALERT
+  RESPONDER_OFFER
+  RESPONDER_ASSIGNED
+  STATUS_UPDATE
+  INCIDENT_CLOSED
+  COMPENSATION_UPDATE
+  ESCALATION
+}
+
+enum SosDeliveryStatus {
+  QUEUED
+  SENT
+  ACCEPTED
+  DELIVERED
+  FAILED
+  SKIPPED
+}
+
+enum SosCompensationApprovalStatus {
+  ESTIMATED
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+}
+
+enum SosCompensationPayoutStatus {
+  NOT_APPLICABLE
+  PENDING
+  PROCESSING
+  PAID
+  FAILED
+}
+
+enum SosCooldownStatus {
+  ACTIVE
+  EXPIRED
+  CANCELLED
+}
+
+enum SosOperatorActionType {
+  ACKNOWLEDGE
+  CALL_AFFECTED
+  CONTACT_EMERGENCY_CONTACT
+  VIEW_LOCATION
+  MANUAL_OFFER
+  ASSIGN_RESPONDER
+  REASSIGN_RESPONDER
+  RECORD_ARRIVAL
+  RECORD_ASSISTANCE
+  ESCALATE_EMERGENCY_SERVICES
+  EMERGENCY_HANDOVER
+  ADD_NOTE
+  APPROVE_COMPENSATION
+  REJECT_COMPENSATION
+  RESOLVE
+  CLOSE
+  MARK_FALSE_ALARM
 }
 
 enum SupportTicketStatus {
@@ -176,6 +337,48 @@ enum SheFallbackPolicy {
   EXPAND_TO_STANDARD
   WAIT_LONGER
   FAIL_WITH_MESSAGE
+}
+
+enum SafetyAssistanceStatus {
+  REQUESTED
+  QUEUED
+  ASSIGNED
+  CALL_INITIATED
+  CONNECTED
+  MONITORING
+  COMPLETED
+  CANCELLED
+  FAILED
+  ESCALATED
+}
+
+enum SafetyOperatorStatus {
+  OFFLINE
+  AVAILABLE
+  BUSY
+  ON_BREAK
+}
+
+enum SafetyCallStatus {
+  PENDING
+  RINGING
+  CONNECTED
+  ENDED
+  FAILED
+  BUSY
+  NO_ANSWER
+}
+
+enum SafetyAssistanceClosedReason {
+  RIDE_COMPLETED
+  RIDE_CANCELLED
+  CUSTOMER_ENDED
+  OPERATOR_ENDED
+  ADMIN_ENDED
+  CALL_FAILED
+  NO_OPERATOR
+  ESCALATED_TO_SOS
+  SYSTEM
 }
 
 // ─── Identity ────────────────────────────────────────────────────────────────
@@ -198,10 +401,13 @@ model User {
   customer         Customer?
   pilot            Pilot?
   admin            Admin?
+  safetyOperator   SafetyOperator?
   auditLogs        AuditLog[]            @relation("AuditActor")
   deviceTokens     DeviceToken[]
   notifications    Notification[]
   notificationPrefs NotificationPreference[]
+  emergencyContacts EmergencyContact[]
+  sosIncidentsTriggered SOSIncident[] @relation("SosTriggeredByUser")
 
   @@index([userType, status])
   @@map("users")
@@ -292,17 +498,19 @@ model OtpVerification {
 // ─── Customer ────────────────────────────────────────────────────────────────
 
 model Customer {
-  id          String          @id @default(uuid()) @db.Uuid
-  userId      String          @unique @map("user_id") @db.Uuid
-  firstName   String?         @map("first_name") @db.VarChar(100)
-  lastName    String?         @map("last_name") @db.VarChar(100)
-  gender      Gender          @default(UNSPECIFIED)
-  dateOfBirth DateTime?       @map("date_of_birth") @db.Date
-  dobVerified Boolean         @default(false) @map("dob_verified")
-  experience  ExperienceMode  @default(STANDARD)
-  avatarUrl   String?         @map("avatar_url")
-  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt   DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                String          @id @default(uuid()) @db.Uuid
+  userId            String          @unique @map("user_id") @db.Uuid
+  firstName         String?         @map("first_name") @db.VarChar(100)
+  lastName          String?         @map("last_name") @db.VarChar(100)
+  gender            Gender          @default(UNSPECIFIED)
+  dateOfBirth       DateTime?       @map("date_of_birth") @db.Date
+  dobVerified       Boolean         @default(false) @map("dob_verified")
+  experience        ExperienceMode  @default(STANDARD)
+  avatarUrl         String?         @map("avatar_url")
+  profession        String?         @db.VarChar(64)
+  preferredLanguage String?         @map("preferred_language") @db.VarChar(8)
+  createdAt         DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user              User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
   modeSetting       CustomerModeSetting?
@@ -310,12 +518,121 @@ model Customer {
   emergencyContacts EmergencyContact[]
   rides             Ride[]
   payments          Payment[]
-  tripShares        TripShare[]
-  sosIncidents      SOSIncident[]
-  supportTickets    SupportTicket[]
+  tripShares               TripShare[]
+  sosIncidents             SOSIncident[] @relation("SosIncidentLinkedCustomer")
+  supportTickets           SupportTicket[]
+  safetyAssistanceSessions SafetyAssistanceSession[]
+  savedPlaces              SavedPlace[]
+  paymentMethods           CustomerPaymentMethod[]
+  rideRatings              RideRating[]
+  rideTips                 RideTip[]
 
   @@index([experience])
   @@map("customers")
+}
+
+enum SavedPlaceKind {
+  HOME
+  WORK
+  OTHER
+}
+
+model SavedPlace {
+  id        String         @id @default(uuid()) @db.Uuid
+  customerId String        @map("customer_id") @db.Uuid
+  kind      SavedPlaceKind @default(OTHER)
+  label     String         @db.VarChar(120)
+  address   String?        @db.VarChar(500)
+  latitude  Decimal        @db.Decimal(10, 7)
+  longitude Decimal        @db.Decimal(10, 7)
+  placeId   String?        @map("place_id") @db.VarChar(255)
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, kind])
+  @@map("saved_places")
+}
+
+enum CustomerPaymentMethodType {
+  UPI
+  CARD
+  WALLET
+  CASH
+}
+
+model CustomerPaymentMethod {
+  id           String                     @id @default(uuid()) @db.Uuid
+  customerId   String                     @map("customer_id") @db.Uuid
+  type         CustomerPaymentMethodType
+  label        String                     @db.VarChar(120)
+  detail       String?                    @db.VarChar(255)
+  vpa          String?                    @db.VarChar(120)
+  provider     String?                    @db.VarChar(64)
+  fingerprint  String?                    @db.VarChar(128)
+  last4        String?                    @map("last4") @db.VarChar(4)
+  isDefault    Boolean                    @default(false) @map("is_default")
+  createdAt    DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, isDefault])
+  @@unique([customerId, fingerprint])
+  @@map("customer_payment_methods")
+}
+
+model RideRating {
+  id             String   @id @default(uuid()) @db.Uuid
+  rideId         String   @unique @map("ride_id") @db.Uuid
+  customerId     String   @map("customer_id") @db.Uuid
+  pilotId        String   @map("pilot_id") @db.Uuid
+  stars          Int
+  tags           String[] @default([])
+  comment        String?
+  idempotencyKey String   @unique @map("idempotency_key")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  ride     Ride     @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  pilot    Pilot    @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, createdAt])
+  @@index([pilotId, createdAt])
+  @@map("ride_ratings")
+}
+
+enum TipStatus {
+  PENDING
+  PAID
+  FAILED
+}
+
+model RideTip {
+  id                String    @id @default(uuid()) @db.Uuid
+  rideId            String    @map("ride_id") @db.Uuid
+  customerId        String    @map("customer_id") @db.Uuid
+  pilotId           String    @map("pilot_id") @db.Uuid
+  amount            Decimal   @db.Decimal(12, 2)
+  currency          String    @default("INR") @db.VarChar(3)
+  status            TipStatus @default(PENDING)
+  paymentMethodId   String?   @map("payment_method_id") @db.VarChar(64)
+  providerOrderId   String?   @unique @map("provider_order_id")
+  providerPaymentId String?   @unique @map("provider_payment_id")
+  transactionId     String?   @map("transaction_id")
+  idempotencyKey    String    @unique @map("idempotency_key")
+  paidAt            DateTime? @map("paid_at") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  ride     Ride     @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  pilot    Pilot    @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+
+  @@index([rideId, createdAt])
+  @@index([customerId, createdAt])
+  @@map("ride_tips")
 }
 
 model CustomerModeSetting {
@@ -351,17 +668,29 @@ model ModeEligibility {
 }
 
 model EmergencyContact {
-  id         String   @id @default(uuid()) @db.Uuid
-  customerId String   @map("customer_id") @db.Uuid
-  name       String   @db.VarChar(120)
-  phone      String   @db.VarChar(20)
-  relation   String?  @db.VarChar(64)
-  isPrimary  Boolean  @default(false) @map("is_primary")
-  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @map("user_id") @db.Uuid
+  /// Legacy customer-scoped FK — kept for backward-compatible customer APIs.
+  customerId      String?   @map("customer_id") @db.Uuid
+  name            String    @db.VarChar(120)
+  phone           String    @db.VarChar(20)
+  relationship    String?   @map("relationship") @db.VarChar(64)
+  /// Deprecated alias of relationship — retained for older clients.
+  relation        String?   @db.VarChar(64)
+  isPrimary       Boolean   @default(false) @map("is_primary")
+  isVerified      Boolean   @default(false) @map("is_verified")
+  verifiedAt      DateTime? @map("verified_at") @db.Timestamptz(6)
+  notifyOnSos     Boolean   @default(true) @map("notify_on_sos")
+  allowLiveLink   Boolean   @default(false) @map("allow_live_link")
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  sosNotifications SosNotification[]
 
+  @@unique([userId, phone])
+  @@index([userId])
   @@index([customerId])
   @@map("emergency_contacts")
 }
@@ -396,8 +725,16 @@ model Pilot {
   rides           Ride[]             @relation("PilotRides")
   offers          RideOffer[]
   payouts         PilotPayout[]
-  cashCollections CashCollection[]
-  sosIncidents    SOSIncident[]
+  cashCollections          CashCollection[]
+  sosIncidents             SOSIncident[]             @relation("SosIncidentLinkedPilot")
+  sosResponderOffers       SosResponderOffer[]
+  sosResponderAssignments  SosResponderAssignment[]
+  sosCompensations         SosCompensation[]
+  sosCooldowns             SosResponderCooldown[]
+  sosResponderProfile      SosResponderProfile?
+  safetyAssistanceSessions SafetyAssistanceSession[]
+  rideRatings              RideRating[]
+  rideTips                 RideTip[]
 
   @@index([status, sheEligible])
   @@map("pilots")
@@ -561,6 +898,27 @@ model Admin {
   @@map("admins")
 }
 
+/// Safety support operator profile (linked to an ADMIN User).
+model SafetyOperator {
+  id              String               @id @default(uuid()) @db.Uuid
+  userId          String               @unique @map("user_id") @db.Uuid
+  displayName     String               @map("display_name") @db.VarChar(120)
+  phone           String               @db.VarChar(20)
+  avatarUrl       String?              @map("avatar_url")
+  operatorStatus  SafetyOperatorStatus @default(OFFLINE) @map("operator_status")
+  isAvailable     Boolean              @default(false) @map("is_available")
+  activeSessionId String?              @unique @map("active_session_id") @db.Uuid
+  createdAt       DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime             @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user          User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeSession SafetyAssistanceSession? @relation("OperatorActiveSession", fields: [activeSessionId], references: [id], onDelete: SetNull)
+  sessions      SafetyAssistanceSession[] @relation("SessionAssignedOperator")
+
+  @@index([isAvailable, operatorStatus])
+  @@map("safety_operators")
+}
+
 // ─── Service configuration ───────────────────────────────────────────────────
 
 model ServiceCategory {
@@ -573,9 +931,11 @@ model ServiceCategory {
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  vehicleCategory VehicleCategory         @relation(fields: [vehicleCategoryId], references: [id])
-  pricingConfigs  PricingConfiguration[]
-  rides           Ride[]
+  vehicleCategory      VehicleCategory         @relation(fields: [vehicleCategoryId], references: [id])
+  pricingConfigs       PricingConfiguration[]
+  rides                Ride[]
+  heatmapConfigs       HeatmapConfiguration[]
+  surgePricingPolicies SurgePricingPolicy[]
 
   @@map("service_categories")
 }
@@ -591,9 +951,11 @@ model ServiceZone {
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  pricingConfigs PricingConfiguration[]
-  surgeConfigs   SurgeConfiguration[]
-  rides          Ride[]
+  pricingConfigs      PricingConfiguration[]
+  surgeConfigs        SurgeConfiguration[]
+  surgePricingPolicies SurgePricingPolicy[]
+  rides               Ride[]
+  heatmapConfigs      HeatmapConfiguration[]
 
   @@map("service_zones")
 }
@@ -625,6 +987,8 @@ model PricingConfiguration {
   @@map("pricing_configurations")
 }
 
+/// Manual / scheduled zone surge override (calendar windows). Demand-based surge
+/// lives in SurgePricingPolicy and is evaluated independently of HeatMap colour.
 model SurgeConfiguration {
   id            String   @id @default(uuid()) @db.Uuid
   zoneId        String   @map("zone_id") @db.Uuid
@@ -633,6 +997,8 @@ model SurgeConfiguration {
   startsAt      DateTime @map("starts_at") @db.Timestamptz(6)
   endsAt        DateTime @map("ends_at") @db.Timestamptz(6)
   isActive      Boolean  @default(true) @map("is_active")
+  /// When true, this manual window overrides demand-based surge for the zone.
+  isManualOverride Boolean @default(false) @map("is_manual_override")
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   zone ServiceZone @relation(fields: [zoneId], references: [id])
@@ -644,26 +1010,41 @@ model SurgeConfiguration {
 // ─── Booking / Rides ─────────────────────────────────────────────────────────
 
 model FareQuote {
-  id                 String         @id @default(uuid()) @db.Uuid
-  customerId         String         @map("customer_id") @db.Uuid
-  serviceCategoryId  String         @map("service_category_id") @db.Uuid
-  mode               ExperienceMode @default(STANDARD)
-  pickupLat          Decimal        @map("pickup_lat") @db.Decimal(10, 7)
-  pickupLng          Decimal        @map("pickup_lng") @db.Decimal(10, 7)
-  dropLat            Decimal        @map("drop_lat") @db.Decimal(10, 7)
-  dropLng            Decimal        @map("drop_lng") @db.Decimal(10, 7)
-  distanceKm         Decimal        @map("distance_km") @db.Decimal(10, 3)
-  durationMinutes    Decimal        @map("duration_minutes") @db.Decimal(10, 2)
-  currency           String         @default("INR") @db.VarChar(3)
-  estimatedFare      Decimal        @map("estimated_fare") @db.Decimal(12, 2)
-  expiresAt          DateTime       @map("expires_at") @db.Timestamptz(6)
-  idempotencyKey     String?        @unique @map("idempotency_key")
-  createdAt          DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                 String          @id @default(uuid()) @db.Uuid
+  customerId         String          @map("customer_id") @db.Uuid
+  serviceCategoryId  String          @map("service_category_id") @db.Uuid
+  mode               ExperienceMode  @default(STANDARD)
+  status             FareQuoteStatus @default(ACTIVE)
+  pickupLat          Decimal         @map("pickup_lat") @db.Decimal(10, 7)
+  pickupLng          Decimal         @map("pickup_lng") @db.Decimal(10, 7)
+  dropLat            Decimal         @map("drop_lat") @db.Decimal(10, 7)
+  dropLng            Decimal         @map("drop_lng") @db.Decimal(10, 7)
+  h3CellId           String?         @map("h3_cell_id") @db.VarChar(32)
+  distanceKm         Decimal         @map("distance_km") @db.Decimal(10, 3)
+  durationMinutes    Decimal         @map("duration_minutes") @db.Decimal(10, 2)
+  currency           String          @default("INR") @db.VarChar(3)
+  estimatedFare      Decimal         @map("estimated_fare") @db.Decimal(12, 2)
+  surgePolicyId      String?         @map("surge_policy_id") @db.Uuid
+  surgePolicyVersion Int?            @map("surge_policy_version")
+  demandSnapshotAt   DateTime?       @map("demand_snapshot_at") @db.Timestamptz(6)
+  expiresAt          DateTime        @map("expires_at") @db.Timestamptz(6)
+  acceptedAt         DateTime?       @map("accepted_at") @db.Timestamptz(6)
+  cancelledAt        DateTime?       @map("cancelled_at") @db.Timestamptz(6)
+  supersededById     String?         @map("superseded_by_id") @db.Uuid
+  idempotencyKey     String?         @unique @map("idempotency_key")
+  /// Passenger this quote was priced for (self profile or guest). Re-checked at booking.
+  passenger          Json?           @map("passenger")
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  breakdown FareBreakdown?
-  ride      Ride?
+  breakdown   FareBreakdown?
+  ride        Ride?
+  surgePolicy SurgePricingPolicy? @relation(fields: [surgePolicyId], references: [id], onDelete: SetNull)
+  supersededBy FareQuote?         @relation("FareQuoteSupersedes", fields: [supersededById], references: [id], onDelete: SetNull)
+  supersedes   FareQuote[]        @relation("FareQuoteSupersedes")
 
   @@index([customerId, createdAt])
+  @@index([status, expiresAt])
+  @@index([surgePolicyId])
   @@map("fare_quotes")
 }
 
@@ -710,8 +1091,14 @@ model Ride {
   estimatedFare     Decimal        @map("estimated_fare") @db.Decimal(12, 2)
   finalFare         Decimal?       @map("final_fare") @db.Decimal(12, 2)
   currency          String         @default("INR") @db.VarChar(3)
+  paymentMethod     PaymentMethod? @map("payment_method")
+  statusVersion     Int            @default(0) @map("status_version")
   startOtpHash      String?        @map("start_otp_hash")
+  startOtpExpiresAt DateTime?      @map("start_otp_expires_at") @db.Timestamptz(6)
+  startOtpAttempts  Int            @default(0) @map("start_otp_attempts")
   idempotencyKey    String?        @unique @map("idempotency_key")
+  /// Passenger snapshot copied from the fare quote at booking.
+  passenger         Json?          @map("passenger")
   requestedAt       DateTime       @default(now()) @map("requested_at") @db.Timestamptz(6)
   acceptedAt        DateTime?      @map("accepted_at") @db.Timestamptz(6)
   arrivedAt         DateTime?      @map("arrived_at") @db.Timestamptz(6)
@@ -734,11 +1121,15 @@ model Ride {
   payment         Payment?
   commission      Commission?
   cashCollection  CashCollection?
-  tripShares      TripShare[]
-  sosIncidents    SOSIncident[]
-  safetyEvents    SafetyEvent[]
+  rating          RideRating?
+  tips            RideTip[]
+  tripShares               TripShare[]
+  sosIncidents             SOSIncident[]
+  safetyEvents             SafetyEvent[]
+  safetyAssistanceSessions SafetyAssistanceSession[]
 
   @@index([customerId, createdAt])
+  @@index([customerId, status])
   @@index([pilotId, status])
   @@index([status, createdAt])
   @@map("rides")
@@ -766,13 +1157,15 @@ model RideOffer {
 }
 
 model RideEvent {
-  id        String   @id @default(uuid()) @db.Uuid
-  rideId    String   @map("ride_id") @db.Uuid
-  type      String   @db.VarChar(64)
-  actorType String?  @map("actor_type") @db.VarChar(32)
-  actorId   String?  @map("actor_id") @db.Uuid
-  payload   Json?
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id         String      @id @default(uuid()) @db.Uuid
+  rideId     String      @map("ride_id") @db.Uuid
+  type       String      @db.VarChar(64)
+  actorType  String?     @map("actor_type") @db.VarChar(32)
+  actorId    String?     @map("actor_id") @db.Uuid
+  fromStatus RideStatus? @map("from_status")
+  toStatus   RideStatus? @map("to_status")
+  payload    Json?
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
 
   ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
 
@@ -781,13 +1174,14 @@ model RideEvent {
 }
 
 model RideCancellation {
-  id          String      @id @default(uuid()) @db.Uuid
-  rideId      String      @unique @map("ride_id") @db.Uuid
-  cancelledBy CancelledBy @map("cancelled_by")
-  reasonCode  String?     @map("reason_code") @db.VarChar(64)
-  reasonText  String?     @map("reason_text")
-  feeAmount   Decimal     @default(0) @map("fee_amount") @db.Decimal(12, 2)
-  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  id             String      @id @default(uuid()) @db.Uuid
+  rideId         String      @unique @map("ride_id") @db.Uuid
+  cancelledBy    CancelledBy @map("cancelled_by")
+  statusAtCancel RideStatus? @map("status_at_cancel")
+  reasonCode     String?     @map("reason_code") @db.VarChar(64)
+  reasonText     String?     @map("reason_text")
+  feeAmount      Decimal     @default(0) @map("fee_amount") @db.Decimal(12, 2)
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
 
   ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
 
@@ -979,27 +1373,352 @@ model DeviceToken {
   @@map("device_tokens")
 }
 
-// ─── Safety ──────────────────────────────────────────────────────────────────
+// ─── Safety / SOS Emergency Response ─────────────────────────────────────────
 
 model SOSIncident {
-  id          String    @id @default(uuid()) @db.Uuid
-  rideId      String?   @map("ride_id") @db.Uuid
-  customerId  String    @map("customer_id") @db.Uuid
-  pilotId     String?   @map("pilot_id") @db.Uuid
-  status      SosStatus @default(OPEN)
-  latitude    Decimal?  @db.Decimal(10, 7)
-  longitude   Decimal?  @db.Decimal(10, 7)
-  notes       String?
-  resolvedAt  DateTime? @map("resolved_at") @db.Timestamptz(6)
-  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                   String             @id @default(uuid()) @db.Uuid
+  incidentNumber       String             @unique @map("incident_number") @db.VarChar(32)
+  triggeredByUserId    String             @map("triggered_by_user_id") @db.Uuid
+  triggeredByRole      SosTriggeredByRole @map("triggered_by_role")
+  customerId           String?            @map("customer_id") @db.Uuid
+  pilotId              String?            @map("pilot_id") @db.Uuid
+  rideId               String?            @map("ride_id") @db.Uuid
+  assistanceSessionId  String?            @unique @map("assistance_session_id") @db.Uuid
+  incidentType         SosIncidentType    @default(CUSTOMER_SOS) @map("incident_type")
+  severity             SosSeverity        @default(CRITICAL)
+  status               SosStatus          @default(OPEN)
+  triggerLatitude      Decimal?           @map("trigger_latitude") @db.Decimal(10, 7)
+  triggerLongitude     Decimal?           @map("trigger_longitude") @db.Decimal(10, 7)
+  triggerAccuracy      Decimal?           @map("trigger_accuracy") @db.Decimal(8, 2)
+  triggerLocationAt    DateTime?          @map("trigger_location_at") @db.Timestamptz(6)
+  lastLatitude         Decimal?           @map("last_latitude") @db.Decimal(10, 7)
+  lastLongitude        Decimal?           @map("last_longitude") @db.Decimal(10, 7)
+  lastLocationAccuracy Decimal?           @map("last_location_accuracy") @db.Decimal(8, 2)
+  lastLocationAt       DateTime?          @map("last_location_at") @db.Timestamptz(6)
+  locationStale        Boolean            @default(false) @map("location_stale")
+  locationShareToken   String?            @unique @map("location_share_token") @db.VarChar(64)
+  locationShareExpiresAt DateTime?        @map("location_share_expires_at") @db.Timestamptz(6)
+  /// Legacy mirrored fields for older admin/demo clients.
+  latitude             Decimal?           @db.Decimal(10, 7)
+  longitude            Decimal?           @db.Decimal(10, 7)
+  notes                String?
+  idempotencyKey       String?            @unique @map("idempotency_key") @db.VarChar(128)
+  searchRadiusMeters   Int                @default(2000) @map("search_radius_meters")
+  searchStage          Int                @default(0) @map("search_stage")
+  contactsNotifiedAt   DateTime?          @map("contacts_notified_at") @db.Timestamptz(6)
+  adminAlertedAt       DateTime?          @map("admin_alerted_at") @db.Timestamptz(6)
+  acknowledgedAt       DateTime?          @map("acknowledged_at") @db.Timestamptz(6)
+  acknowledgedByAdminId String?           @map("acknowledged_by_admin_id") @db.Uuid
+  resolvedAt           DateTime?          @map("resolved_at") @db.Timestamptz(6)
+  closedAt             DateTime?          @map("closed_at") @db.Timestamptz(6)
+  resolutionReason     String?            @map("resolution_reason")
+  escalationNotes      String?            @map("escalation_notes")
+  emergencyHandoverAt  DateTime?          @map("emergency_handover_at") @db.Timestamptz(6)
+  emergencyHandoverRef String?            @map("emergency_handover_ref") @db.VarChar(128)
+  createdAt            DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  ride     Ride?     @relation(fields: [rideId], references: [id])
-  customer Customer  @relation(fields: [customerId], references: [id])
-  pilot    Pilot?    @relation(fields: [pilotId], references: [id])
+  triggeredByUser    User                      @relation("SosTriggeredByUser", fields: [triggeredByUserId], references: [id])
+  ride               Ride?                     @relation(fields: [rideId], references: [id])
+  customer           Customer?                 @relation("SosIncidentLinkedCustomer", fields: [customerId], references: [id])
+  pilot              Pilot?                    @relation("SosIncidentLinkedPilot", fields: [pilotId], references: [id])
+  assistanceSession  SafetyAssistanceSession?  @relation(fields: [assistanceSessionId], references: [id], onDelete: SetNull)
+  locationHistory    SosLocationHistory[]
+  responderOffers    SosResponderOffer[]
+  responderAssignment SosResponderAssignment?
+  operatorActions    SosOperatorAction[]
+  notifications      SosNotification[]
+  compensation       SosCompensation?
+  cooldowns          SosResponderCooldown[]
+  events             SosIncidentEvent[]
 
   @@index([status, createdAt])
+  @@index([triggeredByUserId, status])
+  @@index([customerId, createdAt])
+  @@index([pilotId, createdAt])
+  @@index([rideId])
   @@map("sos_incidents")
+}
+
+model SosLocationHistory {
+  id         String   @id @default(uuid()) @db.Uuid
+  incidentId String   @map("incident_id") @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  latitude   Decimal  @db.Decimal(10, 7)
+  longitude  Decimal  @db.Decimal(10, 7)
+  accuracy   Decimal? @db.Decimal(8, 2)
+  heading    Decimal? @db.Decimal(6, 2)
+  speed      Decimal? @db.Decimal(8, 2)
+  source     String   @default("device") @db.VarChar(32)
+  recordedAt DateTime @map("recorded_at") @db.Timestamptz(6)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  incident SOSIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([incidentId, recordedAt])
+  @@index([userId, recordedAt])
+  @@map("sos_location_history")
+}
+
+model SosResponderProfile {
+  id                 String    @id @default(uuid()) @db.Uuid
+  pilotId            String    @unique @map("pilot_id") @db.Uuid
+  optedIn            Boolean   @default(false) @map("opted_in")
+  optedInAt          DateTime? @map("opted_in_at") @db.Timestamptz(6)
+  optedOutAt         DateTime? @map("opted_out_at") @db.Timestamptz(6)
+  totalResponses     Int       @default(0) @map("total_responses")
+  verifiedCompletions Int      @default(0) @map("verified_completions")
+  reliabilityScore   Decimal   @default(50) @map("reliability_score") @db.Decimal(5, 2)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  pilot Pilot @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+
+  @@index([optedIn])
+  @@map("sos_responder_profiles")
+}
+
+model SosResponderOffer {
+  id                 String         @id @default(uuid()) @db.Uuid
+  incidentId         String         @map("incident_id") @db.Uuid
+  pilotId            String         @map("pilot_id") @db.Uuid
+  distanceMeters     Decimal        @map("distance_meters") @db.Decimal(10, 2)
+  estimatedEtaSeconds Int?          @map("estimated_eta_seconds")
+  score              Decimal        @db.Decimal(8, 4)
+  scoreBreakdown     Json?          @map("score_breakdown")
+  offerStatus        SosOfferStatus @default(PENDING) @map("offer_status")
+  offeredAt          DateTime       @default(now()) @map("offered_at") @db.Timestamptz(6)
+  expiresAt          DateTime       @map("expires_at") @db.Timestamptz(6)
+  respondedAt        DateTime?      @map("responded_at") @db.Timestamptz(6)
+  rejectionReason    String?        @map("rejection_reason")
+  batchIndex         Int            @default(0) @map("batch_index")
+  createdAt          DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  incident SOSIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  pilot    Pilot       @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+
+  @@unique([incidentId, pilotId, batchIndex])
+  @@index([pilotId, offerStatus])
+  @@index([incidentId, offerStatus])
+  @@index([expiresAt])
+  @@map("sos_responder_offers")
+}
+
+model SosResponderAssignment {
+  id                    String                 @id @default(uuid()) @db.Uuid
+  incidentId            String                 @unique @map("incident_id") @db.Uuid
+  pilotId               String                 @map("pilot_id") @db.Uuid
+  offerId               String?                @map("offer_id") @db.Uuid
+  status                SosAssignmentStatus    @default(ASSIGNED)
+  verificationStatus    SosVerificationStatus  @default(UNVERIFIED) @map("verification_status")
+  assignedAt            DateTime               @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  acceptedAt            DateTime?              @map("accepted_at") @db.Timestamptz(6)
+  enRouteAt             DateTime?              @map("en_route_at") @db.Timestamptz(6)
+  arrivedAt             DateTime?              @map("arrived_at") @db.Timestamptz(6)
+  assistanceStartedAt   DateTime?              @map("assistance_started_at") @db.Timestamptz(6)
+  assistanceCompletedAt DateTime?              @map("assistance_completed_at") @db.Timestamptz(6)
+  completionNotes       String?                @map("completion_notes")
+  createdAt             DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  incident SOSIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  pilot    Pilot       @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+
+  @@index([pilotId, status])
+  @@map("sos_responder_assignments")
+}
+
+model SosOperatorAction {
+  id          String                @id @default(uuid()) @db.Uuid
+  incidentId  String                @map("incident_id") @db.Uuid
+  adminUserId String                @map("admin_user_id") @db.Uuid
+  actionType  SosOperatorActionType @map("action_type")
+  notes       String?
+  metadata    Json?
+  createdAt   DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  incident SOSIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([incidentId, createdAt])
+  @@index([adminUserId, createdAt])
+  @@map("sos_operator_actions")
+}
+
+model SosNotification {
+  id                 String              @id @default(uuid()) @db.Uuid
+  incidentId         String              @map("incident_id") @db.Uuid
+  recipientUserId    String?             @map("recipient_user_id") @db.Uuid
+  emergencyContactId String?             @map("emergency_contact_id") @db.Uuid
+  channel            NotificationChannel
+  notificationType   SosNotificationType @map("notification_type")
+  deliveryStatus     SosDeliveryStatus   @default(QUEUED) @map("delivery_status")
+  providerReference  String?             @map("provider_reference") @db.VarChar(128)
+  payload            Json?
+  attemptedAt        DateTime?           @map("attempted_at") @db.Timestamptz(6)
+  deliveredAt        DateTime?           @map("delivered_at") @db.Timestamptz(6)
+  failureReason      String?             @map("failure_reason")
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  incident         SOSIncident      @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  emergencyContact EmergencyContact? @relation(fields: [emergencyContactId], references: [id], onDelete: SetNull)
+
+  @@index([incidentId, notificationType])
+  @@index([deliveryStatus, createdAt])
+  @@map("sos_notifications")
+}
+
+model SosCompensation {
+  id                   String                         @id @default(uuid()) @db.Uuid
+  incidentId           String                         @unique @map("incident_id") @db.Uuid
+  responderPilotId     String                         @map("responder_pilot_id") @db.Uuid
+  baseReward           Decimal                        @map("base_reward") @db.Decimal(12, 2)
+  additionalReward     Decimal                        @default(0) @map("additional_reward") @db.Decimal(12, 2)
+  totalReward          Decimal                        @map("total_reward") @db.Decimal(12, 2)
+  currency             String                         @default("INR") @db.VarChar(3)
+  approvalStatus       SosCompensationApprovalStatus  @default(ESTIMATED) @map("approval_status")
+  payoutStatus         SosCompensationPayoutStatus    @default(NOT_APPLICABLE) @map("payout_status")
+  approvedBy           String?                        @map("approved_by") @db.Uuid
+  rejectedReason       String?                        @map("rejected_reason")
+  transactionReference String?                        @map("transaction_reference") @db.VarChar(128)
+  approvedAt           DateTime?                      @map("approved_at") @db.Timestamptz(6)
+  paidAt               DateTime?                      @map("paid_at") @db.Timestamptz(6)
+  createdAt            DateTime                       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime                       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  incident SOSIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  pilot    Pilot       @relation(fields: [responderPilotId], references: [id], onDelete: Cascade)
+
+  @@index([responderPilotId, approvalStatus])
+  @@index([approvalStatus, createdAt])
+  @@map("sos_compensations")
+}
+
+model SosResponderCooldown {
+  id         String            @id @default(uuid()) @db.Uuid
+  pilotId    String            @map("pilot_id") @db.Uuid
+  incidentId String            @map("incident_id") @db.Uuid
+  startsAt   DateTime          @map("starts_at") @db.Timestamptz(6)
+  endsAt     DateTime          @map("ends_at") @db.Timestamptz(6)
+  status     SosCooldownStatus @default(ACTIVE)
+  createdAt  DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  pilot    Pilot       @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+  incident SOSIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([pilotId, status, endsAt])
+  @@index([endsAt])
+  @@map("sos_responder_cooldowns")
+}
+
+model SosIncidentEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  incidentId String   @map("incident_id") @db.Uuid
+  actorId    String?  @map("actor_id") @db.Uuid
+  actorRole  String?  @map("actor_role") @db.VarChar(32)
+  eventType  String   @map("event_type") @db.VarChar(64)
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  incident SOSIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([incidentId, createdAt])
+  @@index([eventType, createdAt])
+  @@map("sos_incident_events")
+}
+
+model SosConfig {
+  id                        String   @id @default(uuid()) @db.Uuid
+  key                       String   @unique @db.VarChar(64)
+  searchRadiiMeters         Int[]    @default([2000, 5000, 10000]) @map("search_radii_meters")
+  offerTimeoutSeconds       Int      @default(18) @map("offer_timeout_seconds")
+  offerBatchSize            Int      @default(3) @map("offer_batch_size")
+  weightEta                 Decimal  @default(0.45) @map("weight_eta") @db.Decimal(4, 3)
+  weightDistance            Decimal  @default(0.25) @map("weight_distance") @db.Decimal(4, 3)
+  weightAvailability        Decimal  @default(0.15) @map("weight_availability") @db.Decimal(4, 3)
+  weightQuality             Decimal  @default(0.15) @map("weight_quality") @db.Decimal(4, 3)
+  baseRewardInr             Decimal  @default(100) @map("base_reward_inr") @db.Decimal(12, 2)
+  additionalRewardInr       Decimal  @default(50) @map("additional_reward_inr") @db.Decimal(12, 2)
+  maxRewardInr              Decimal  @default(250) @map("max_reward_inr") @db.Decimal(12, 2)
+  cooldownMinutes           Int      @default(60) @map("cooldown_minutes")
+  maxEmergencyContacts      Int      @default(5) @map("max_emergency_contacts")
+  locationShareTtlMinutes   Int      @default(120) @map("location_share_ttl_minutes")
+  staleLocationSeconds      Int      @default(90) @map("stale_location_seconds")
+  allowUnverifiedLiveLink   Boolean  @default(false) @map("allow_unverified_live_link")
+  updatedAt                 DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdAt                 DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("sos_config")
+}
+
+model SafetyAssistanceSession {
+  id                  String                         @id @default(uuid()) @db.Uuid
+  rideId              String                         @map("ride_id") @db.Uuid
+  customerId          String                         @map("customer_id") @db.Uuid
+  pilotId             String?                        @map("pilot_id") @db.Uuid
+  assignedOperatorId  String?                        @map("assigned_operator_id") @db.Uuid
+  status              SafetyAssistanceStatus         @default(REQUESTED)
+  requestedAt         DateTime                       @default(now()) @map("requested_at") @db.Timestamptz(6)
+  assignedAt          DateTime?                      @map("assigned_at") @db.Timestamptz(6)
+  callInitiatedAt     DateTime?                      @map("call_initiated_at") @db.Timestamptz(6)
+  callConnectedAt     DateTime?                      @map("call_connected_at") @db.Timestamptz(6)
+  callEndedAt         DateTime?                      @map("call_ended_at") @db.Timestamptz(6)
+  closedAt            DateTime?                      @map("closed_at") @db.Timestamptz(6)
+  closedReason        SafetyAssistanceClosedReason?  @map("closed_reason")
+  notes               String?
+  createdAt           DateTime                       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime                       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  ride             Ride                   @relation(fields: [rideId], references: [id])
+  customer         Customer               @relation(fields: [customerId], references: [id])
+  pilot            Pilot?                 @relation(fields: [pilotId], references: [id])
+  assignedOperator SafetyOperator?        @relation("SessionAssignedOperator", fields: [assignedOperatorId], references: [id])
+  activeForOperator SafetyOperator?       @relation("OperatorActiveSession")
+  events           SafetyAssistanceEvent[]
+  calls            SafetyCall[]
+  sosIncident      SOSIncident?
+
+  @@index([customerId, status])
+  @@index([rideId, status])
+  @@index([assignedOperatorId, status])
+  @@index([status, requestedAt])
+  @@map("safety_assistance_sessions")
+}
+
+model SafetyAssistanceEvent {
+  id            String   @id @default(uuid()) @db.Uuid
+  sessionId     String   @map("session_id") @db.Uuid
+  eventType     String   @map("event_type") @db.VarChar(64)
+  actorId       String?  @map("actor_id") @db.Uuid
+  eventMetadata Json?    @map("event_metadata")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session SafetyAssistanceSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@map("safety_assistance_events")
+}
+
+model SafetyCall {
+  id              String           @id @default(uuid()) @db.Uuid
+  sessionId       String           @map("session_id") @db.Uuid
+  provider        String           @db.VarChar(32)
+  providerCallId  String?          @map("provider_call_id")
+  status          SafetyCallStatus @default(PENDING)
+  startedAt       DateTime?        @map("started_at") @db.Timestamptz(6)
+  connectedAt     DateTime?        @map("connected_at") @db.Timestamptz(6)
+  endedAt         DateTime?        @map("ended_at") @db.Timestamptz(6)
+  durationSeconds Int?             @map("duration_seconds")
+  failureReason   String?          @map("failure_reason")
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  session SafetyAssistanceSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@index([provider, providerCallId])
+  @@map("safety_calls")
 }
 
 model TripShare {
@@ -1105,4 +1824,237 @@ model WebhookEvent {
 
   @@unique([provider, eventId])
   @@map("webhook_events")
+}
+
+// ─── Live Demand Heatmap ─────────────────────────────────────────────────────
+
+enum HeatmapIntensity {
+  GREY
+  GREEN
+  YELLOW
+  ORANGE
+  RED
+}
+
+enum HeatmapDemandEventType {
+  RIDE_REQUESTED
+  RIDE_SEARCHING
+  RIDE_OFFERED
+  RIDE_ACCEPTED
+  RIDE_CANCELLED
+  RIDE_EXPIRED
+  RIDE_NO_PILOT
+  RIDE_COMPLETED
+}
+
+/// Per city/category runtime configuration for live heatmap aggregation.
+model HeatmapConfiguration {
+  id                     String   @id @default(uuid()) @db.Uuid
+  cityId                 String   @map("city_id") @db.VarChar(64)
+  zoneId                 String?  @map("zone_id") @db.Uuid
+  categoryId             String?  @map("category_id") @db.Uuid
+  resolution             Int      @default(8)
+  demandWindowSeconds    Int      @default(300) @map("demand_window_seconds")
+  pilotFreshnessSeconds  Int      @default(60) @map("pilot_freshness_seconds")
+  greenThreshold         Decimal  @default(0.5) @map("green_threshold") @db.Decimal(8, 4)
+  yellowThreshold        Decimal  @default(1.5) @map("yellow_threshold") @db.Decimal(8, 4)
+  orangeThreshold        Decimal  @default(3.0) @map("orange_threshold") @db.Decimal(8, 4)
+  redThreshold           Decimal  @default(5.0) @map("red_threshold") @db.Decimal(8, 4)
+  zeroSupplyIntensity    HeatmapIntensity @default(RED) @map("zero_supply_intensity")
+  emaAlpha               Decimal  @default(0.35) @map("ema_alpha") @db.Decimal(5, 4)
+  hysteresisMargin       Decimal  @default(0.25) @map("hysteresis_margin") @db.Decimal(8, 4)
+  broadcastIntervalMs    Int      @default(5000) @map("broadcast_interval_ms")
+  snapshotIntervalSeconds Int     @default(60) @map("snapshot_interval_seconds")
+  enabled                Boolean  @default(true)
+  updatedByAdminId       String?  @map("updated_by_admin_id") @db.Uuid
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  zone     ServiceZone?     @relation(fields: [zoneId], references: [id], onDelete: SetNull)
+  category ServiceCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+
+  @@unique([cityId, zoneId, categoryId])
+  @@index([cityId, enabled])
+  @@map("heatmap_configurations")
+}
+
+/// Durable demand event log for analytics + Redis recovery (idempotent per ride+type).
+model HeatmapDemandEvent {
+  id          String                 @id @default(uuid()) @db.Uuid
+  rideId      String                 @map("ride_id") @db.Uuid
+  h3CellId    String                 @map("h3_cell_id") @db.VarChar(32)
+  resolution  Int
+  categoryId  String                 @map("category_id") @db.Uuid
+  cityId      String                 @map("city_id") @db.VarChar(64)
+  zoneId      String?                @map("zone_id") @db.Uuid
+  eventType   HeatmapDemandEventType @map("event_type")
+  isActiveDemand Boolean             @default(false) @map("is_active_demand")
+  occurredAt  DateTime               @map("occurred_at") @db.Timestamptz(6)
+  processedAt DateTime               @default(now()) @map("processed_at") @db.Timestamptz(6)
+  createdAt   DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([rideId, eventType])
+  @@index([h3CellId, categoryId, occurredAt])
+  @@index([cityId, occurredAt])
+  @@index([isActiveDemand, occurredAt])
+  @@map("heatmap_demand_events")
+}
+
+/// Latest known H3 cell for an eligible Pilot (not full GPS history).
+model HeatmapPilotCell {
+  id                 String   @id @default(uuid()) @db.Uuid
+  pilotId            String   @unique @map("pilot_id") @db.Uuid
+  h3CellId           String   @map("h3_cell_id") @db.VarChar(32)
+  resolution         Int
+  categoryId         String   @map("category_id") @db.Uuid
+  cityId             String   @map("city_id") @db.VarChar(64)
+  availabilityStatus String   @map("availability_status") @db.VarChar(32)
+  locationTimestamp  DateTime @map("location_timestamp") @db.Timestamptz(6)
+  isEligibleSupply   Boolean  @default(false) @map("is_eligible_supply")
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([h3CellId, categoryId, isEligibleSupply])
+  @@index([cityId, updatedAt])
+  @@map("heatmap_pilot_cells")
+}
+
+/// Periodic aggregated cell snapshots for analytics (not realtime source of truth).
+model HeatmapCellSnapshot {
+  id              String            @id @default(uuid()) @db.Uuid
+  cityId          String            @map("city_id") @db.VarChar(64)
+  zoneId          String?           @map("zone_id") @db.Uuid
+  h3CellId        String            @map("h3_cell_id") @db.VarChar(32)
+  resolution      Int
+  categoryId      String            @map("category_id") @db.Uuid
+  activeDemand    Int               @map("active_demand")
+  availablePilots Int               @map("available_pilots")
+  demandPressure  Decimal           @map("demand_pressure") @db.Decimal(12, 4)
+  intensity       HeatmapIntensity
+  smoothedPressure Decimal          @map("smoothed_pressure") @db.Decimal(12, 4)
+  calculatedAt    DateTime          @map("calculated_at") @db.Timestamptz(6)
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([cityId, categoryId, calculatedAt])
+  @@index([h3CellId, calculatedAt])
+  @@map("heatmap_cell_snapshots")
+}
+
+/// Admin audit trail for heatmap configuration changes.
+model HeatmapConfigAudit {
+  id          String   @id @default(uuid()) @db.Uuid
+  configId    String   @map("config_id") @db.Uuid
+  adminId     String   @map("admin_id") @db.Uuid
+  beforeJson  Json     @map("before_json")
+  afterJson   Json     @map("after_json")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([configId, createdAt])
+  @@map("heatmap_config_audits")
+}
+
+// ─── Surge Pricing (demand-based; separate from HeatMap colour) ──────────────
+
+/// Admin-managed demand→multiplier policy. HeatMap intensity never auto-applies this.
+model SurgePricingPolicy {
+  id                    String   @id @default(uuid()) @db.Uuid
+  name                  String   @db.VarChar(160)
+  cityId                String   @map("city_id") @db.VarChar(64)
+  zoneId                String?  @map("zone_id") @db.Uuid
+  categoryId            String?  @map("category_id") @db.Uuid
+  /// Optional H3 cell scope; null = all cells in city/zone.
+  h3CellId              String?  @map("h3_cell_id") @db.VarChar(32)
+  enabled               Boolean  @default(false)
+  /// Higher priority wins when multiple policies match (specific > broad).
+  priority              Int      @default(100)
+  demandWindowSeconds   Int      @default(300) @map("demand_window_seconds")
+  minimumDemand         Int      @default(2) @map("minimum_demand")
+  minimumSupply         Int      @default(0) @map("minimum_supply")
+  maximumMultiplier     Decimal  @default(1.50) @map("maximum_multiplier") @db.Decimal(4, 2)
+  /// Entry pressure required to activate surge (> exit for hysteresis).
+  entryPressure         Decimal  @default(0.5) @map("entry_pressure") @db.Decimal(8, 4)
+  /// Exit pressure below which surge returns toward 1.0x.
+  exitPressure          Decimal  @default(0.35) @map("exit_pressure") @db.Decimal(8, 4)
+  smoothingAlpha        Decimal  @default(0.35) @map("smoothing_alpha") @db.Decimal(5, 4)
+  neighbourRingK        Int      @default(1) @map("neighbour_ring_k")
+  maxDataAgeSeconds     Int      @default(90) @map("max_data_age_seconds")
+  unmetDemandMultiplier Decimal  @default(1.25) @map("unmet_demand_multiplier") @db.Decimal(4, 2)
+  /// JSON array of { minPressure, maxPressure|null, multiplier }.
+  thresholds            Json
+  /// Which fare components are multiplied by surge (JSON string array).
+  surgeableComponents   Json     @default("[\"baseFare\",\"distanceCharge\",\"timeCharge\",\"waitingCharge\",\"extras\"]") @map("surgeable_components")
+  /// Days of week 0=Sun … 6=Sat; empty/null = every day.
+  daysOfWeek            Int[]    @default([]) @map("days_of_week")
+  /// Minutes from midnight UTC inclusive; null = always.
+  activeFromMinute      Int?     @map("active_from_minute")
+  activeToMinute        Int?     @map("active_to_minute")
+  effectiveFrom         DateTime @default(now()) @map("effective_from") @db.Timestamptz(6)
+  effectiveUntil        DateTime? @map("effective_until") @db.Timestamptz(6)
+  version               Int      @default(1)
+  published             Boolean  @default(false)
+  emergencyDisabled     Boolean  @default(false) @map("emergency_disabled")
+  createdByAdminId      String?  @map("created_by_admin_id") @db.Uuid
+  approvedByAdminId     String?  @map("approved_by_admin_id") @db.Uuid
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  zone      ServiceZone?     @relation(fields: [zoneId], references: [id], onDelete: SetNull)
+  category  ServiceCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  snapshots SurgePricingSnapshot[]
+  quotes    FareQuote[]
+  audits    PricingAuditLog[]
+
+  @@index([cityId, enabled, published])
+  @@index([zoneId, categoryId, enabled])
+  @@index([priority, effectiveFrom])
+  @@map("surge_pricing_policies")
+}
+
+/// Point-in-time surge calculation for a cell/category (analytics + audit, not fare authority).
+model SurgePricingSnapshot {
+  id                  String                 @id @default(uuid()) @db.Uuid
+  h3CellId            String                 @map("h3_cell_id") @db.VarChar(32)
+  cityId              String                 @map("city_id") @db.VarChar(64)
+  zoneId              String?                @map("zone_id") @db.Uuid
+  categoryId          String                 @map("category_id") @db.Uuid
+  activeDemand        Int                    @map("active_demand")
+  availableSupply     Int                    @map("available_supply")
+  demandPressure      Decimal                @map("demand_pressure") @db.Decimal(12, 4)
+  smoothedPressure    Decimal                @map("smoothed_pressure") @db.Decimal(12, 4)
+  proposedMultiplier  Decimal                @map("proposed_multiplier") @db.Decimal(4, 2)
+  appliedMultiplier   Decimal                @map("applied_multiplier") @db.Decimal(4, 2)
+  eligibilityStatus   SurgeEligibilityStatus @map("eligibility_status")
+  eligibilityReason   String?                @map("eligibility_reason")
+  multiplierSource    SurgeMultiplierSource  @default(NONE) @map("multiplier_source")
+  policyId            String?                @map("policy_id") @db.Uuid
+  policyVersion       Int?                   @map("policy_version")
+  dataFreshnessSeconds Int                   @default(0) @map("data_freshness_seconds")
+  degraded            Boolean                @default(false)
+  calculatedAt        DateTime               @map("calculated_at") @db.Timestamptz(6)
+  createdAt           DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  policy SurgePricingPolicy? @relation(fields: [policyId], references: [id], onDelete: SetNull)
+
+  @@index([cityId, categoryId, calculatedAt])
+  @@index([h3CellId, categoryId, calculatedAt])
+  @@index([policyId, calculatedAt])
+  @@map("surge_pricing_snapshots")
+}
+
+/// Audit trail for surge / pricing policy changes.
+model PricingAuditLog {
+  id           String             @id @default(uuid()) @db.Uuid
+  policyId     String?            @map("policy_id") @db.Uuid
+  actorId      String             @map("actor_id") @db.Uuid
+  action       PricingAuditAction
+  previousValue Json?             @map("previous_value")
+  newValue     Json?              @map("new_value")
+  reason       String?
+  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  policy SurgePricingPolicy? @relation(fields: [policyId], references: [id], onDelete: SetNull)
+
+  @@index([policyId, createdAt])
+  @@index([actorId, createdAt])
+  @@map("pricing_audit_logs")
 }

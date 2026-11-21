@@ -26,7 +26,12 @@ safetyRouter.post(
       if (!req.user?.customerId) throw AppError.forbidden();
       sendSuccess(
         res,
-        await safetyService.triggerSos({ customerId: req.user.customerId, ...req.body }),
+        await safetyService.triggerSos({
+          customerId: req.user.customerId,
+          userId: req.user.id,
+          idempotencyKey: req.header('Idempotency-Key') ?? undefined,
+          ...req.body,
+        }),
         201,
       );
     } catch (error) {
