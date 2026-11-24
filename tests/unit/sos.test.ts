@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeIndianPhone } from '../../src/modules/sos/sos.service';
-import { generateIncidentNumber } from '../../src/modules/sos/sos.mapper';
+import { generateIncidentNumber, mapSosDeliveryStatus } from '../../src/modules/sos/sos.mapper';
 import {
   ACTIVE_SOS_STATUSES,
   TERMINAL_SOS_STATUSES,
@@ -20,6 +20,13 @@ describe('SOS helpers', () => {
     const b = generateIncidentNumber();
     expect(a.startsWith('SOS')).toBe(true);
     expect(a).not.toBe(b);
+  });
+
+  it('does not treat a queued SMS as delivered', () => {
+    expect(mapSosDeliveryStatus('QUEUED')).toBe('pending');
+    expect(mapSosDeliveryStatus('ACCEPTED')).toBe('sent');
+    expect(mapSosDeliveryStatus('DELIVERED')).toBe('delivered');
+    expect(mapSosDeliveryStatus('FAILED')).toBe('failed');
   });
 
   it('keeps active and terminal status sets disjoint', () => {

@@ -11,6 +11,7 @@ import {
   matchingWeightsForMode,
   rideIsSilverMode,
 } from './silverDispatch';
+import { ETA_SHORTLIST, rankByPickupEta } from './rankCandidates';
 
 export interface MatchCandidate {
   pilotId: string;
@@ -91,9 +92,13 @@ export class MatchingService {
       return [];
     }
 
-    // Eligibility already applied as a hard SQL filter — rank only eligible pilots.
-    const scored = await this.scoreCandidates(nearby, input.pickup, input.mode);
-    const ranked = scored.sort((a, b) => b.score - a.score);
+    // Eligibility already applied as a hard SQL filter. Shortlist the closest
+    // pilots, then rank those by traffic-aware pickup ETA.
+    const shortlist = [...nearby]
+      .sort((a, b) => Number(a.distance_m) - Number(b.distance_m))
+      .slice(0, ETA_SHORTLIST);
+    const scored = await this.scoreCandidates(shortlist, input.pickup, input.mode);
+    const ranked = rankByPickupEta(scored);
     logger.info(
       {
         event: 'ELIGIBLE_PILOTS_FOUND',

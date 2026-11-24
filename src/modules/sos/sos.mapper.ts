@@ -6,6 +6,39 @@ import type {
 import { getSosConfig } from './sos.config';
 import type { SosIncidentPublicDto } from './sos.types';
 
+export interface SosContactNotificationRow {
+  id: string;
+  emergencyContactId: string | null;
+  channel: string;
+  deliveryStatus: string;
+  failureReason: string | null;
+  attemptedAt: Date | null;
+  deliveredAt: Date | null;
+  emergencyContact?: { id: string; name: string } | null;
+}
+
+/**
+ * Provider acceptance is "sent", not "delivered".
+ * QUEUED stays pending until the provider accepts the message.
+ */
+export function mapSosDeliveryStatus(
+  status: string,
+): 'pending' | 'sent' | 'delivered' | 'failed' | 'unavailable' {
+  switch (status) {
+    case 'DELIVERED':
+      return 'delivered';
+    case 'SENT':
+    case 'ACCEPTED':
+      return 'sent';
+    case 'FAILED':
+      return 'failed';
+    case 'SKIPPED':
+      return 'unavailable';
+    default:
+      return 'pending';
+  }
+}
+
 function num(value: { toNumber?: () => number } | number | null | undefined): number | null {
   if (value == null) return null;
   if (typeof value === 'number') return value;
@@ -16,6 +49,7 @@ export async function toSosIncidentDto(
   incident: SOSIncident & {
     responderAssignment?: SosResponderAssignment | null;
     events?: SosIncidentEvent[];
+    notifications?: SosContactNotificationRow[];
   },
   options?: { includeEvents?: boolean; includeShareUrl?: boolean },
 ): Promise<SosIncidentPublicDto> {
@@ -53,6 +87,16 @@ export async function toSosIncidentDto(
     createdAt: incident.createdAt.toISOString(),
     updatedAt: incident.updatedAt.toISOString(),
     locationShareUrl: shareUrl,
+    contactNotifications: incident.notifications?.map((row) => ({
+      id: row.id,
+      contactId: row.emergencyContactId,
+      contactName: row.emergencyContact?.name ?? null,
+      channel: row.channel,
+      deliveryStatus: mapSosDeliveryStatus(row.deliveryStatus),
+      failureReason: row.failureReason,
+      attemptedAt: row.attemptedAt?.toISOString() ?? null,
+      deliveredAt: row.deliveredAt?.toISOString() ?? null,
+    })),
     assignment: incident.responderAssignment
       ? {
           id: incident.responderAssignment.id,

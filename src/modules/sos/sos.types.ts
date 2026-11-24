@@ -105,6 +105,17 @@ export interface SosIncidentPublicDto {
   createdAt: string;
   updatedAt: string;
   locationShareUrl: string | null;
+  /** Per-contact delivery receipts. Phone numbers are never included. */
+  contactNotifications?: Array<{
+    id: string;
+    contactId: string | null;
+    contactName: string | null;
+    channel: string;
+    deliveryStatus: string;
+    failureReason: string | null;
+    attemptedAt: string | null;
+    deliveredAt: string | null;
+  }>;
   assignment?: {
     id: string;
     pilotId: string;

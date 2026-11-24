@@ -94,14 +94,26 @@ export class SosNotificationService {
       }
     }
 
+    const receipts = await prisma.sosNotification.findMany({
+      where: { incidentId, notificationType: SosNotificationType.CONTACT_ALERT },
+      select: { deliveryStatus: true },
+    });
+    const accepted = receipts.filter((row) =>
+      row.deliveryStatus === SosDeliveryStatus.ACCEPTED ||
+      row.deliveryStatus === SosDeliveryStatus.SENT ||
+      row.deliveryStatus === SosDeliveryStatus.DELIVERED,
+    ).length;
+
     await prisma.sOSIncident.update({
       where: { id: incidentId },
       data: {
-        contactsNotifiedAt: new Date(),
+        // A timestamp means the provider accepted at least one message, not that every contact was delivered.
+        contactsNotifiedAt: accepted > 0 ? new Date() : incident.contactsNotifiedAt,
         status:
-          incident.status === SosStatus.TRIGGERED ||
-          incident.status === SosStatus.INCIDENT_CREATED ||
-          incident.status === SosStatus.OPEN
+          accepted > 0 &&
+          (incident.status === SosStatus.TRIGGERED ||
+            incident.status === SosStatus.INCIDENT_CREATED ||
+            incident.status === SosStatus.OPEN)
             ? SosStatus.CONTACTS_NOTIFIED
             : incident.status,
       },
@@ -109,9 +121,9 @@ export class SosNotificationService {
 
     await recordSosEvent({
       incidentId,
-      eventType: 'CONTACTS_NOTIFIED',
+      eventType: accepted > 0 ? 'CONTACTS_NOTIFIED' : 'CONTACTS_NOTIFY_RESULT',
       actorRole: 'SYSTEM',
-      metadata: { contactCount: contacts.length },
+      metadata: { contactCount: contacts.length, accepted },
     });
 
     getSocketGateway()?.emitToRoom(`sos:incident:${incidentId}`, 'sos:contact', {

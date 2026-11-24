@@ -34,6 +34,16 @@ function parseDate(value?: Date | string): Date | undefined {
   return Number.isNaN(d.getTime()) ? undefined : d;
 }
 
+const sosIncidentDetailInclude = {
+  responderAssignment: true,
+  events: { orderBy: { createdAt: 'asc' as const }, take: 100 },
+  notifications: {
+    where: { notificationType: SosNotificationType.CONTACT_ALERT },
+    include: { emergencyContact: { select: { id: true, name: true } } },
+    orderBy: { createdAt: 'asc' as const },
+  },
+} satisfies Prisma.SOSIncidentInclude;
+
 function validateCoordinates(lat?: number, lng?: number): void {
   if (lat == null && lng == null) return;
   if (lat == null || lng == null) {
@@ -51,7 +61,7 @@ export class SosService {
     if (input.idempotencyKey) {
       const existing = await prisma.sOSIncident.findUnique({
         where: { idempotencyKey: input.idempotencyKey },
-        include: { responderAssignment: true, events: { orderBy: { createdAt: 'asc' } } },
+        include: sosIncidentDetailInclude,
       });
       if (existing) {
         return {
@@ -67,7 +77,7 @@ export class SosService {
         status: { in: ACTIVE_SOS_STATUSES },
       },
       orderBy: { createdAt: 'desc' },
-      include: { responderAssignment: true, events: { orderBy: { createdAt: 'asc' } } },
+      include: sosIncidentDetailInclude,
     });
     if (open) {
       return {
@@ -301,7 +311,7 @@ export class SosService {
 
     const full = await prisma.sOSIncident.findUniqueOrThrow({
       where: { id: incident.id },
-      include: { responderAssignment: true, events: { orderBy: { createdAt: 'asc' } } },
+      include: sosIncidentDetailInclude,
     });
 
     return {
@@ -317,10 +327,7 @@ export class SosService {
   ) {
     const incident = await prisma.sOSIncident.findUnique({
       where: { id: incidentId },
-      include: {
-        responderAssignment: true,
-        events: { orderBy: { createdAt: 'asc' }, take: 100 },
-      },
+      include: sosIncidentDetailInclude,
     });
     if (!incident) throw AppError.notFound('SOS incident not found');
 
@@ -335,10 +342,7 @@ export class SosService {
         status: { in: ACTIVE_SOS_STATUSES },
       },
       orderBy: { createdAt: 'desc' },
-      include: {
-        responderAssignment: true,
-        events: { orderBy: { createdAt: 'asc' }, take: 50 },
-      },
+      include: sosIncidentDetailInclude,
     });
     if (!incident) return null;
     return toSosIncidentDto(incident, { includeEvents: true });
@@ -367,7 +371,7 @@ export class SosService {
         closedAt: new Date(),
         resolutionReason: reason ?? 'Cancelled by user',
       },
-      include: { responderAssignment: true, events: { orderBy: { createdAt: 'asc' } } },
+      include: sosIncidentDetailInclude,
     });
     await recordSosEvent({
       incidentId,
@@ -377,7 +381,7 @@ export class SosService {
       metadata: { reason },
     });
     await this.cancelPendingOffers(incidentId);
-    this.broadcastIncident(updated.id, updated.status);
+    this.broadcastIncident(updated.id, updated.status, updated.pilotId);
     return toSosIncidentDto(updated, { includeEvents: true });
   }
 
@@ -393,7 +397,7 @@ export class SosService {
         status: SosStatus.FALSE_ALARM_REVIEW,
         resolutionReason: reason ?? 'Marked false alarm by user',
       },
-      include: { responderAssignment: true, events: { orderBy: { createdAt: 'asc' } } },
+      include: sosIncidentDetailInclude,
     });
     await recordSosEvent({
       incidentId,
@@ -408,7 +412,7 @@ export class SosService {
       status: updated.status,
       falseAlarm: true,
     });
-    this.broadcastIncident(updated.id, updated.status);
+    this.broadcastIncident(updated.id, updated.status, updated.pilotId);
     return toSosIncidentDto(updated, { includeEvents: true });
   }
 
@@ -791,12 +795,17 @@ export class SosService {
     });
   }
 
-  private broadcastIncident(incidentId: string, status: SosStatus): void {
-    getSocketGateway()?.emitToRoom(`sos:incident:${incidentId}`, 'sos:incident', {
-      incidentId,
-      status,
-    });
-    getSocketGateway()?.emitToAdmin('admin:sos:update', { incidentId, status });
+  private broadcastIncident(
+    incidentId: string,
+    status: SosStatus,
+    pilotId?: string | null,
+  ): void {
+    const payload = { incidentId, status };
+    getSocketGateway()?.emitToRoom(`sos:incident:${incidentId}`, 'sos:incident', payload);
+    if (pilotId) {
+      getSocketGateway()?.emitToRoom(`sos:pilot:${pilotId}`, 'sos:incident', payload);
+    }
+    getSocketGateway()?.emitToAdmin('admin:sos:update', payload);
   }
 }
 
