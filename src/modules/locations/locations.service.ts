@@ -57,6 +57,7 @@ export class LocationsService {
     }
 
     const previous = await this.getCachedPilotLocation(input.pilotId);
+    const e = env();
     const decision = evaluateLocationUpdate(
       {
         latitude: input.latitude,
@@ -67,6 +68,12 @@ export class LocationsService {
         recordedAt: input.recordedAt,
       },
       previous,
+      Date.now(),
+      {
+        maxAccuracyM: e.LOCATION_MAX_ACCURACY_METERS,
+        maxSpeedMps: e.LOCATION_MAX_SPEED_MPS,
+        maxFixAgeMs: e.LOCATION_MAX_FIX_AGE_MS,
+      },
     );
     if (!decision.accept) {
       throw AppError.badRequest(decision.reason);
@@ -115,6 +122,8 @@ export class LocationsService {
         recorded_at = EXCLUDED.recorded_at,
         updated_at = EXCLUDED.updated_at,
         geom = EXCLUDED.geom
+      WHERE pilot_locations.recorded_at IS NULL
+         OR EXCLUDED.recorded_at >= pilot_locations.recorded_at
     `;
 
     await redis.setex(`pilot:location:${input.pilotId}`, ttl, JSON.stringify(payload));
@@ -162,7 +171,11 @@ export class LocationsService {
     this.validateCoordinates(input.latitude, input.longitude);
 
     const radius = input.radiusMeters ?? env().MATCHING_RADIUS_METERS;
-    const staleBefore = new Date(Date.now() - env().LOCATION_STALE_SECONDS * 1000);
+    // Matching cutoff: stale always excluded; degraded optional via config.
+    const matchMaxAgeSeconds = env().LOCATION_MATCH_ALLOW_DEGRADED
+      ? env().LOCATION_STALE_SECONDS
+      : env().LOCATION_DEGRADED_SECONDS;
+    const staleBefore = new Date(Date.now() - matchMaxAgeSeconds * 1000);
     const limit = input.limit ?? 20;
     const requireShe = input.requireSheEligible ?? false;
 

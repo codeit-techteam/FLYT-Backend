@@ -1,4 +1,4 @@
-import { ExperienceMode, Prisma, type PricingConfiguration } from '@prisma/client';
+import { ExperienceMode, Prisma, TimingPreference, type PricingConfiguration } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { prisma } from '../../config/database';
 import { env } from '../../config/env';
@@ -8,6 +8,11 @@ import { getMapsProvider } from '../../infrastructure/maps';
 import { mapsService } from '../maps/services/maps.service';
 import { modesService } from '../modes/modes.service';
 import type { StoredRidePassenger } from '../modes/rideSubject';
+import {
+  assertResolvedScheduleTiming,
+  assertSchedulingEnabled,
+  schedulePolicy,
+} from '../scheduling/scheduling.policy';
 import { surgePricingService } from './services/surge-pricing.service';
 import type { SurgeEligibilityResult } from './surge.types';
 
@@ -22,6 +27,11 @@ export interface FareCalculationInput {
   waitingMinutes?: number;
   extras?: number;
   idempotencyKey?: string;
+  /** When set, quote is for a scheduled (future) pickup. */
+  scheduledPickupAt?: Date | string;
+  timingPreference?: TimingPreference | 'DEPART' | 'ARRIVE';
+  /** ARRIVE mode: customer-selected desired arrival instant. */
+  desiredArrivalAt?: Date | string;
 }
 
 export interface RateCardInput {
@@ -33,6 +43,9 @@ export interface RateCardInput {
   passenger?: StoredRidePassenger | null;
   /** Optional subset of service category codes; defaults to every priced active category. */
   serviceCategoryCodes?: string[];
+  scheduledPickupAt?: Date | string;
+  timingPreference?: TimingPreference | 'DEPART' | 'ARRIVE';
+  desiredArrivalAt?: Date | string;
 }
 
 export interface FareBreakdownResult {
@@ -92,6 +105,14 @@ export interface RateCardResult {
   distanceKm: number;
   durationMinutes: number;
   options: RateCardOption[];
+  /** Present when quoting a scheduled ride. */
+  scheduled?: {
+    pickupAt: string;
+    dropoffAt: string;
+    timingPreference: 'DEPART' | 'ARRIVE';
+    arrivalBufferMinutes: number;
+    trafficMayChange: boolean;
+  };
 }
 
 export class PricingService {
@@ -100,6 +121,7 @@ export class PricingService {
     expiresAt: Date;
     breakdown: FareBreakdownResult;
     mode: ExperienceMode;
+    scheduled?: RateCardResult['scheduled'];
   }> {
     if (input.idempotencyKey) {
       const existing = await prisma.fareQuote.findUnique({
@@ -112,17 +134,49 @@ export class PricingService {
           expiresAt: existing.expiresAt,
           mode: existing.mode,
           breakdown: this.mapBreakdown(existing.breakdown, existing),
+          scheduled: existing.scheduledPickupAt
+            ? {
+                pickupAt: existing.scheduledPickupAt.toISOString(),
+                dropoffAt: new Date(
+                  existing.scheduledPickupAt.getTime() + Number(existing.durationMinutes) * 60_000,
+                ).toISOString(),
+                timingPreference: (existing.timingPreference ?? 'DEPART') as 'DEPART' | 'ARRIVE',
+                arrivalBufferMinutes: existing.arrivalBufferMinutes ?? schedulePolicy().arrivalBufferMinutes,
+                trafficMayChange: true,
+              }
+            : undefined,
         };
       }
     }
 
     mapsService.assertPickup(input.pickup.lat, input.pickup.lng);
+    const schedule = this.resolveScheduleFields(input);
     const eligibility = await modesService.resolveRideMode(input.customerId, input.mode, input.passenger);
     const pricing = await this.getActivePricing(input.serviceCategoryId);
-    const route = await getMapsProvider().getRoute(input.pickup, input.drop);
 
-    const distanceKm = route.distanceMeters / 1000;
-    const durationMinutes = route.durationSeconds / 60;
+    // First pass: DEPART uses traffic at pickup; ARRIVE needs a baseline duration first.
+    let route = await getMapsProvider().getRoute(input.pickup, input.drop, {
+      departureTime: schedule?.preference === 'DEPART' ? schedule.pickupAt : undefined,
+    });
+
+    let distanceKm = route.distanceMeters / 1000;
+    let durationMinutes = route.durationSeconds / 60;
+
+    // Re-resolve Arrive timing now that we have a real duration.
+    let finalized = schedule
+      ? this.finalizeScheduleTiming(input, durationMinutes)
+      : null;
+
+    // ARRIVE: re-query Routes API with the computed departure so traffic is for the right window.
+    if (finalized?.preference === 'ARRIVE') {
+      route = await getMapsProvider().getRoute(input.pickup, input.drop, {
+        departureTime: finalized.pickupAt,
+      });
+      distanceKm = route.distanceMeters / 1000;
+      durationMinutes = route.durationSeconds / 60;
+      finalized = this.finalizeScheduleTiming(input, durationMinutes);
+    }
+
     const surge = await this.resolveSurge({
       pickup: input.pickup,
       categoryId: input.serviceCategoryId,
@@ -142,6 +196,10 @@ export class PricingService {
       surgeMeta: surge,
     });
 
+    const quoteTtlSeconds = finalized
+      ? schedulePolicy().quoteTtlSeconds
+      : env().FARE_QUOTE_TTL_SECONDS;
+
     const quote = await this.persistQuote({
       customerId: input.customerId,
       serviceCategoryId: input.serviceCategoryId,
@@ -153,8 +211,12 @@ export class PricingService {
       breakdown,
       currency: pricing.currency,
       idempotencyKey: input.idempotencyKey,
+      expiresAt: new Date(Date.now() + quoteTtlSeconds * 1000),
       surge,
       passenger: eligibility.passenger,
+      scheduledPickupAt: finalized?.pickupAt,
+      timingPreference: finalized?.preference,
+      arrivalBufferMinutes: finalized?.arrivalBufferMinutes,
     });
 
     return {
@@ -162,6 +224,15 @@ export class PricingService {
       expiresAt: quote.expiresAt,
       mode: eligibility.effectiveMode,
       breakdown: { ...breakdown, commissionPercent: Number(pricing.commissionPercent) },
+      scheduled: finalized
+        ? {
+            pickupAt: finalized.pickupAt.toISOString(),
+            dropoffAt: finalized.dropoffAt.toISOString(),
+            timingPreference: finalized.preference,
+            arrivalBufferMinutes: finalized.arrivalBufferMinutes,
+            trafficMayChange: true,
+          }
+        : undefined,
     };
   }
 
@@ -171,14 +242,29 @@ export class PricingService {
    */
   async quoteRateCard(input: RateCardInput): Promise<RateCardResult> {
     mapsService.assertPickup(input.pickup.lat, input.pickup.lng);
+    const scheduleHint = this.resolveScheduleFields(input);
     const eligibility = await modesService.resolveRideModeForBrowse(
       input.customerId,
       input.mode,
       input.passenger,
     );
-    const route = await getMapsProvider().getRoute(input.pickup, input.drop);
-    const distanceKm = route.distanceMeters / 1000;
-    const durationMinutes = route.durationSeconds / 60;
+    let route = await getMapsProvider().getRoute(input.pickup, input.drop, {
+      departureTime: scheduleHint?.preference === 'DEPART' ? scheduleHint.pickupAt : undefined,
+    });
+    let distanceKm = route.distanceMeters / 1000;
+    let durationMinutes = route.durationSeconds / 60;
+    let finalized = scheduleHint
+      ? this.finalizeScheduleTiming(input, durationMinutes)
+      : null;
+
+    if (finalized?.preference === 'ARRIVE') {
+      route = await getMapsProvider().getRoute(input.pickup, input.drop, {
+        departureTime: finalized.pickupAt,
+      });
+      distanceKm = route.distanceMeters / 1000;
+      durationMinutes = route.durationSeconds / 60;
+      finalized = this.finalizeScheduleTiming(input, durationMinutes);
+    }
 
     const categories = await prisma.serviceCategory.findMany({
       where: {
@@ -207,7 +293,8 @@ export class PricingService {
       throw AppError.notFound('No active fare options for this route');
     }
 
-    const quoteTtlMs = (env().FARE_QUOTE_TTL_SECONDS ?? 300) * 1000;
+    const quoteTtlMs =
+      (finalized ? schedulePolicy().quoteTtlSeconds : env().FARE_QUOTE_TTL_SECONDS ?? 300) * 1000;
     const expiresAt = new Date(Date.now() + quoteTtlMs);
     const options: RateCardOption[] = [];
 
@@ -244,6 +331,9 @@ export class PricingService {
         expiresAt,
         surge,
         passenger: eligibility.passenger,
+        scheduledPickupAt: finalized?.pickupAt,
+        timingPreference: finalized?.preference,
+        arrivalBufferMinutes: finalized?.arrivalBufferMinutes,
       });
 
       const tripMinutes = Math.max(4, Math.round(durationMinutes));
@@ -287,7 +377,87 @@ export class PricingService {
       distanceKm: Number(distanceKm.toFixed(3)),
       durationMinutes: Number(durationMinutes.toFixed(2)),
       options,
+      scheduled: finalized
+        ? {
+            pickupAt: finalized.pickupAt.toISOString(),
+            dropoffAt: finalized.dropoffAt.toISOString(),
+            timingPreference: finalized.preference,
+            arrivalBufferMinutes: finalized.arrivalBufferMinutes,
+            trafficMayChange: true,
+          }
+        : undefined,
     };
+  }
+
+  /** Detect whether the request is for a scheduled quote and parse tentative pickup. */
+  private resolveScheduleFields(input: {
+    scheduledPickupAt?: Date | string;
+    timingPreference?: TimingPreference | 'DEPART' | 'ARRIVE';
+    desiredArrivalAt?: Date | string;
+  }): { pickupAt: Date; preference: 'DEPART' | 'ARRIVE' } | null {
+    const preference = (input.timingPreference ??
+      (input.desiredArrivalAt ? 'ARRIVE' : input.scheduledPickupAt ? 'DEPART' : null)) as
+      | 'DEPART'
+      | 'ARRIVE'
+      | null;
+    if (!preference && !input.scheduledPickupAt && !input.desiredArrivalAt) return null;
+    assertSchedulingEnabled();
+    if (preference === 'ARRIVE') {
+      const arrival = this.parseInstant(input.desiredArrivalAt ?? input.scheduledPickupAt);
+      if (!arrival) {
+        throw AppError.badRequest('desiredArrivalAt is required for Arrive timing', {
+          code: 'SCHEDULE_INVALID',
+        });
+      }
+      return { pickupAt: arrival, preference: 'ARRIVE' };
+    }
+    const pickup = this.parseInstant(input.scheduledPickupAt);
+    if (!pickup) {
+      throw AppError.badRequest('scheduledPickupAt is required for Depart timing', {
+        code: 'SCHEDULE_INVALID',
+      });
+    }
+    return { pickupAt: pickup, preference: 'DEPART' };
+  }
+
+  private finalizeScheduleTiming(
+    input: {
+      scheduledPickupAt?: Date | string;
+      timingPreference?: TimingPreference | 'DEPART' | 'ARRIVE';
+      desiredArrivalAt?: Date | string;
+    },
+    durationMinutes: number,
+  ): {
+    pickupAt: Date;
+    dropoffAt: Date;
+    preference: 'DEPART' | 'ARRIVE';
+    arrivalBufferMinutes: number;
+  } {
+    const hint = this.resolveScheduleFields(input);
+    if (!hint) {
+      throw AppError.badRequest('Missing schedule timing', { code: 'SCHEDULE_INVALID' });
+    }
+    const selectedAt =
+      hint.preference === 'ARRIVE'
+        ? this.parseInstant(input.desiredArrivalAt ?? input.scheduledPickupAt)!
+        : this.parseInstant(input.scheduledPickupAt)!;
+    const resolved = assertResolvedScheduleTiming({
+      preference: hint.preference,
+      selectedAt,
+      durationMinutes,
+    });
+    return {
+      pickupAt: resolved.pickupAt,
+      dropoffAt: resolved.dropoffAt,
+      preference: hint.preference,
+      arrivalBufferMinutes: resolved.arrivalBufferMinutes,
+    };
+  }
+
+  private parseInstant(value?: Date | string | null): Date | null {
+    if (!value) return null;
+    const d = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
   }
 
   private async persistQuote(input: {
@@ -304,6 +474,9 @@ export class PricingService {
     expiresAt?: Date;
     surge?: SurgeEligibilityResult;
     passenger?: StoredRidePassenger | null;
+    scheduledPickupAt?: Date;
+    timingPreference?: 'DEPART' | 'ARRIVE';
+    arrivalBufferMinutes?: number;
   }) {
     const ttlMs = (env().FARE_QUOTE_TTL_SECONDS ?? 300) * 1000;
     const expiresAt = input.expiresAt ?? new Date(Date.now() + ttlMs);
@@ -325,6 +498,9 @@ export class PricingService {
         surgePolicyId: input.surge?.pricingPolicyId,
         surgePolicyVersion: input.surge?.pricingPolicyVersion,
         demandSnapshotAt: input.surge?.calculatedAt,
+        scheduledPickupAt: input.scheduledPickupAt,
+        timingPreference: input.timingPreference,
+        arrivalBufferMinutes: input.arrivalBufferMinutes,
         expiresAt,
         idempotencyKey: input.idempotencyKey,
         ...(input.passenger

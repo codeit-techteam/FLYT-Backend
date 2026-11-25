@@ -74,3 +74,17 @@ customersRouter.post(
   validateRequest({ params: z.object({ methodId: z.string().uuid() }) }),
   customersController.setDefaultPaymentMethod,
 );
+
+customersRouter.get('/me/support-tickets', customersController.listMySupportTickets);
+customersRouter.post(
+  '/me/support-tickets',
+  validateRequest({
+    body: z
+      .object({
+        subject: z.string().min(3).max(200),
+        body: z.string().min(5).max(5000),
+      })
+      .strict(),
+  }),
+  customersController.createSupportTicket,
+);

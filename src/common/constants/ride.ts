@@ -3,8 +3,10 @@ import { RideStatus } from '@prisma/client';
 /**
  * Backend-authoritative ride lifecycle transitions.
  * ARRIVED = pilot arrived (spec PILOT_ARRIVED). OTP is a gate, not a status.
+ * SCHEDULED = future booking; dispatch starts later via BullMQ.
  */
 export const RIDE_TRANSITIONS: Record<RideStatus, RideStatus[]> = {
+  SCHEDULED: [RideStatus.SEARCHING, RideStatus.CANCELLED, RideStatus.EXPIRED],
   REQUESTED: [RideStatus.SEARCHING, RideStatus.CANCELLED, RideStatus.EXPIRED],
   SEARCHING: [
     RideStatus.OFFERED,
@@ -33,6 +35,7 @@ export const RIDE_TRANSITIONS: Record<RideStatus, RideStatus[]> = {
   NO_PILOT_FOUND: [RideStatus.CANCELLED, RideStatus.SEARCHING, RideStatus.EXPIRED],
 };
 
+/** Live / in-progress statuses — excludes SCHEDULED (future bookings). */
 export const ACTIVE_RIDE_STATUSES: RideStatus[] = [
   RideStatus.REQUESTED,
   RideStatus.SEARCHING,
@@ -42,8 +45,19 @@ export const ACTIVE_RIDE_STATUSES: RideStatus[] = [
   RideStatus.IN_PROGRESS,
 ];
 
+/** Statuses that block a pilot from overlapping another commitment. */
+export const PILOT_BUSY_STATUSES: RideStatus[] = [
+  RideStatus.ACCEPTED,
+  RideStatus.ARRIVED,
+  RideStatus.IN_PROGRESS,
+];
+
+/** Upcoming scheduled bookings still waiting for dispatch. */
+export const SCHEDULED_PENDING_STATUSES: RideStatus[] = [RideStatus.SCHEDULED];
+
 /** Statuses from which a customer may cancel. */
 export const CUSTOMER_CANCELLABLE: RideStatus[] = [
+  RideStatus.SCHEDULED,
   RideStatus.REQUESTED,
   RideStatus.SEARCHING,
   RideStatus.OFFERED,

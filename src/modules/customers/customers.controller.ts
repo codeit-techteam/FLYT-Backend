@@ -266,6 +266,28 @@ export class CustomersController {
       next(error);
     }
   };
+
+  createSupportTicket = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.user?.customerId) throw AppError.forbidden();
+      sendSuccess(
+        res,
+        await customersService.createSupportTicket(req.user.customerId, req.body),
+        201,
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  listMySupportTickets = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.user?.customerId) throw AppError.forbidden();
+      sendSuccess(res, await customersService.listMySupportTickets(req.user.customerId));
+    } catch (error) {
+      next(error);
+    }
+  };
 }
 
 export const customersController = new CustomersController();

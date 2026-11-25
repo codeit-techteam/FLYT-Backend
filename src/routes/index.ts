@@ -27,13 +27,41 @@ import {
 } from '../modules/heatmap/heatmap.routes';
 import { pricingAdminRouter, pricingRouter } from '../modules/pricing/pricing.routes';
 import { mapsRouter } from '../modules/maps/maps.routes';
+import { devicesRouter } from '../modules/devices/devices.routes';
 import { checkDatabaseHealth } from '../config/database';
 import { checkRedisHealth } from '../config/redis';
+import { checkQueueHealth } from '../infrastructure/queues/health';
 
 export const apiRouter = Router();
 
 apiRouter.use('/auth', authRouter);
 apiRouter.use('/maps', mapsRouter);
+apiRouter.use('/devices', devicesRouter);
+
+/** Public booking-window policy for Customer/Pilot clients (no secrets). */
+apiRouter.get('/schedule-policy', async (_req, res, next) => {
+  try {
+    const { getScheduleSettings } = await import('../modules/scheduling/schedule-settings.service');
+    const s = await getScheduleSettings();
+    res.json({
+      success: true,
+      data: {
+        enabled: s.enabled,
+        minLeadMinutes: s.minLeadMinutes,
+        maxHoursAhead: s.maxHoursAhead,
+        freeCancelMinutes: s.freeCancelMinutes,
+        lateCancelFee: s.lateCancelFee,
+        maxReschedules: s.maxReschedules,
+        rescheduleCutoffMinutes: s.rescheduleCutoffMinutes,
+        arrivalBufferMinutes: s.arrivalBufferMinutes,
+        reminderMinutes: s.reminderMinutes,
+        slotMinutes: 15,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 apiRouter.use('/customers', customersRouter);
 apiRouter.use('/pilots', pilotsRouter);
 apiRouter.use('/pilot', pilotOffersRouter);
@@ -60,26 +88,58 @@ apiRouter.use('/service-categories', serviceCategoriesRouter);
 export const healthRouter = Router();
 
 healthRouter.get('/health', async (_req, res) => {
-  const [db, redis] = await Promise.all([checkDatabaseHealth(), checkRedisHealth()]);
-  const status = db && redis ? 'ok' : 'degraded';
-  res.status(status === 'ok' ? 200 : 503).json({
+  const [db, redis, queues] = await Promise.all([
+    checkDatabaseHealth(),
+    checkRedisHealth(),
+    checkQueueHealth(),
+  ]);
+  const queuesOk = queues.rideQueue && queues.notificationQueue;
+  const status = db && redis ? (queuesOk ? 'ok' : 'degraded') : 'unhealthy';
+  res.status(db && redis ? 200 : 503).json({
     success: true,
     data: {
       status,
       uptime: process.uptime(),
       timestamp: new Date().toISOString(),
-      checks: { database: db, redis },
+      checks: {
+        database: db,
+        redis,
+        queues: {
+          ride: queues.rideQueue,
+          notification: queues.notificationQueue,
+          scheduledDispatchRecovery: queues.scheduledDispatchRecoveryJob,
+          counts: queues.counts,
+        },
+      },
     },
   });
 });
 
 healthRouter.get('/ready', async (_req, res) => {
-  const [db, redis] = await Promise.all([checkDatabaseHealth(), checkRedisHealth()]);
+  const [db, redis, queues] = await Promise.all([
+    checkDatabaseHealth(),
+    checkRedisHealth(),
+    checkQueueHealth(),
+  ]);
   if (!db || !redis) {
-    res.status(503).json({ success: false, error: { code: 'NOT_READY', message: 'Dependencies not ready' } });
+    res.status(503).json({
+      success: false,
+      error: { code: 'NOT_READY', message: 'Dependencies not ready' },
+      data: { database: db, redis, queues: queues.rideQueue },
+    });
     return;
   }
-  res.json({ success: true, data: { ready: true } });
+  res.json({
+    success: true,
+    data: {
+      ready: true,
+      queues: {
+        ride: queues.rideQueue,
+        notification: queues.notificationQueue,
+        scheduledDispatchRecovery: queues.scheduledDispatchRecoveryJob,
+      },
+    },
+  });
 });
 
 healthRouter.get('/live', (_req, res) => {

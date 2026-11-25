@@ -45,6 +45,12 @@ const JUMP_MIN_METERS = 150;
 const DUPLICATE_MS = 1_500;
 const DUPLICATE_METERS = 4;
 
+export interface LocationValidationLimits {
+  maxAccuracyM?: number;
+  maxSpeedMps?: number;
+  maxFixAgeMs?: number;
+}
+
 function metersBetween(aLat: number, aLng: number, bLat: number, bLng: number): number {
   const R = 6_371_000;
   const dLat = ((bLat - aLat) * Math.PI) / 180;
@@ -76,7 +82,12 @@ export function evaluateLocationUpdate(
   input: LocationFixInput,
   previous: PreviousPilotFix | null,
   now = Date.now(),
+  limits: LocationValidationLimits = {},
 ): LocationDecision {
+  const maxAccuracyM = limits.maxAccuracyM ?? MAX_ACCURACY_M;
+  const maxSpeedMps = limits.maxSpeedMps ?? MAX_SPEED_MPS;
+  const maxFixAgeMs = limits.maxFixAgeMs ?? MAX_AGE_MS;
+
   const latitude = input.latitude;
   const longitude = input.longitude;
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
@@ -98,14 +109,14 @@ export function evaluateLocationUpdate(
     if (parsed - now > FUTURE_SKEW_MS) {
       return { accept: false, reason: 'GPS timestamp is in the future' };
     }
-    if (now - parsed > MAX_AGE_MS) {
+    if (now - parsed > maxFixAgeMs) {
       return { accept: false, reason: 'GPS fix is too old' };
     }
     recordedMs = parsed;
   }
 
   const accuracy = finiteOrNull(input.accuracyM);
-  if (accuracy != null && (accuracy < 0 || accuracy > MAX_ACCURACY_M)) {
+  if (accuracy != null && (accuracy < 0 || accuracy > maxAccuracyM)) {
     return { accept: false, reason: 'GPS accuracy is not usable' };
   }
 
@@ -117,6 +128,11 @@ export function evaluateLocationUpdate(
     const previousMs = Date.parse(previous.recordedAt);
     const distance = metersBetween(previous.lat, previous.lng, latitude, longitude);
     const dtMs = Number.isFinite(previousMs) ? Math.max(0, recordedMs - previousMs) : 0;
+
+    // Out-of-order device clocks: never accept a fix older than the last stored fix.
+    if (Number.isFinite(previousMs) && recordedMs + 250 < previousMs) {
+      return { accept: false, reason: 'GPS timestamp is older than the last accepted fix' };
+    }
 
     if (dtMs <= DUPLICATE_MS && distance <= DUPLICATE_METERS) {
       return {
@@ -136,7 +152,7 @@ export function evaluateLocationUpdate(
     const driftAllowance = weak ? Math.max(accuracy * 3, 120) : 0;
     const elapsedSec = Math.max(dtMs / 1000, 0.5);
     const implied = distance / elapsedSec;
-    if (!weak && distance > JUMP_MIN_METERS && implied > MAX_SPEED_MPS && distance > driftAllowance) {
+    if (!weak && distance > JUMP_MIN_METERS && implied > maxSpeedMps && distance > driftAllowance) {
       return { accept: false, reason: 'GPS jump is not physically possible' };
     }
   }

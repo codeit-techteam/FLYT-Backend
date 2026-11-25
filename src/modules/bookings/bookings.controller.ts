@@ -69,13 +69,29 @@ export class BookingsController {
         cursor: typeof req.query.cursor === 'string' ? req.query.cursor : undefined,
         limit: req.query.limit ? Number(req.query.limit) : undefined,
         status: req.query.status as never,
+        rideType: req.query.rideType as never,
         statusGroup:
           req.query.statusGroup === 'completed' ||
           req.query.statusGroup === 'cancelled' ||
+          req.query.statusGroup === 'scheduled' ||
           req.query.statusGroup === 'all'
             ? req.query.statusGroup
             : undefined,
       });
+      sendSuccess(res, result);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  reschedule = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.user?.customerId) throw AppError.forbidden();
+      const result = await bookingsService.rescheduleRide(
+        req.params.rideId!,
+        req.user.customerId,
+        req.body,
+      );
       sendSuccess(res, result);
     } catch (error) {
       next(error);

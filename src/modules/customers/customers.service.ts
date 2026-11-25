@@ -562,6 +562,33 @@ export class CustomersService {
     ]);
     return this.listPaymentMethods(customerId);
   }
+
+  async createSupportTicket(
+    customerId: string,
+    input: { subject: string; body: string },
+  ) {
+    const subject = input.subject.trim();
+    const body = input.body.trim();
+    if (subject.length < 3) throw AppError.validation('Subject must be at least 3 characters');
+    if (body.length < 5) throw AppError.validation('Message must be at least 5 characters');
+
+    return prisma.supportTicket.create({
+      data: {
+        customerId,
+        subject: subject.slice(0, 200),
+        body,
+        status: 'OPEN',
+      },
+    });
+  }
+
+  async listMySupportTickets(customerId: string) {
+    return prisma.supportTicket.findMany({
+      where: { customerId },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+  }
 }
 
 export const customersService = new CustomersService();

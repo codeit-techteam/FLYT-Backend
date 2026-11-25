@@ -44,9 +44,12 @@ export class MatchingService {
     sheRulesApply: boolean;
     sheFallbackPolicy: SheFallbackPolicy;
     vehicleCategoryId?: string;
+    /** Override search radius (e.g. stepwise expansion). Capped by MATCH_MAX_RADIUS_METERS. */
+    radiusMeters?: number;
   }): Promise<MatchCandidate[]> {
     const requireShe = input.sheRulesApply;
-    const radiusMeters = matchingRadiusMetersForMode(input.mode);
+    const baseRadius = input.radiusMeters ?? matchingRadiusMetersForMode(input.mode);
+    const radiusMeters = Math.min(baseRadius, env().MATCH_MAX_RADIUS_METERS);
 
     const vehicleCategoryIds = await this.resolveCompatibleCategoryIds(input.vehicleCategoryId);
 
@@ -206,7 +209,18 @@ export class MatchingService {
         const route = await maps.getRoute(pickup, pilotPoint);
         etaSeconds = route.durationSeconds;
       } catch (error) {
-        // Never abort matching because Maps is briefly unavailable — use haversine ETA.
+        if (!env().MATCHING_ALLOW_HAVERSINE_ETA_FALLBACK) {
+          logger.warn(
+            {
+              event: 'MATCHING_ETA_SKIPPED',
+              pilotId: row.pilot_id,
+              err: error instanceof Error ? error.message : String(error),
+            },
+            'Maps route failed; haversine ETA fallback disabled',
+          );
+          continue;
+        }
+        // Configurable fallback so a Maps blip does not empty the candidate set.
         const distanceM = Number(row.distance_m);
         etaSeconds = Math.max(60, Math.round((distanceM / 1000 / 25) * 3600));
         logger.warn(

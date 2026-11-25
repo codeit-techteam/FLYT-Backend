@@ -1,11 +1,13 @@
 import { z } from 'zod';
-import { ExperienceMode, Gender, RideStatus } from '@prisma/client';
+import { ExperienceMode, Gender, RideStatus, RideType, TimingPreference } from '@prisma/client';
 
 const coords = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
   address: z.string().max(500).optional(),
 });
+
+const isoDateTime = z.string().datetime({ offset: true }).or(z.string().datetime());
 
 export const ridePassengerSchema = z.object({
   bookingFor: z.enum(['self', 'someone_else']),
@@ -25,6 +27,9 @@ export const quoteSchema = z.object({
   mode: z.nativeEnum(ExperienceMode).optional(),
   passenger: ridePassengerSchema.optional(),
   idempotencyKey: z.string().min(8).max(128).optional(),
+  scheduledPickupAt: isoDateTime.optional(),
+  timingPreference: z.nativeEnum(TimingPreference).optional(),
+  desiredArrivalAt: isoDateTime.optional(),
 });
 
 export const rateCardSchema = z.object({
@@ -33,6 +38,9 @@ export const rateCardSchema = z.object({
   mode: z.nativeEnum(ExperienceMode).optional(),
   passenger: ridePassengerSchema.optional(),
   serviceCategoryCodes: z.array(z.string().min(2).max(64)).max(20).optional(),
+  scheduledPickupAt: isoDateTime.optional(),
+  timingPreference: z.nativeEnum(TimingPreference).optional(),
+  desiredArrivalAt: isoDateTime.optional(),
 });
 
 export const createRideSchema = z.object({
@@ -42,6 +50,19 @@ export const createRideSchema = z.object({
   /** Optional address labels for history UI (coords come from the locked quote). */
   pickupAddress: z.string().max(500).optional(),
   dropAddress: z.string().max(500).optional(),
+  /**
+   * When SCHEDULED (or quote already has scheduledPickupAt), create a future booking
+   * that does not dispatch immediately.
+   */
+  rideType: z.nativeEnum(RideType).optional(),
+});
+
+export const rescheduleRideSchema = z.object({
+  quoteId: z.string().uuid(),
+  scheduledPickupAt: isoDateTime.optional(),
+  desiredArrivalAt: isoDateTime.optional(),
+  timingPreference: z.nativeEnum(TimingPreference).optional(),
+  note: z.string().max(280).optional(),
 });
 
 export const cancelRideSchema = z.object({
@@ -53,11 +74,12 @@ export const listRidesQuerySchema = z.object({
   cursor: z.string().uuid().optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
   status: z.nativeEnum(RideStatus).optional(),
+  rideType: z.nativeEnum(RideType).optional(),
   /**
    * Convenience filter for customer history UI.
    * Ignored when `status` is also provided.
    */
-  statusGroup: z.enum(['all', 'completed', 'cancelled']).optional(),
+  statusGroup: z.enum(['all', 'completed', 'cancelled', 'scheduled']).optional(),
 });
 
 export const rideIdParams = z.object({

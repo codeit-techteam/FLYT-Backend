@@ -11,6 +11,7 @@ import {
   quoteSchema,
   rateCardSchema,
   rateRideSchema,
+  rescheduleRideSchema,
   rideIdParams,
   tipOrderParams,
   verifyTipSchema,
@@ -94,6 +95,13 @@ bookingsRouter.post(
   '/:rideId/cancel',
   validateRequest({ params: rideIdParams, body: cancelRideSchema }),
   bookingsController.cancel,
+);
+
+bookingsRouter.post(
+  '/:rideId/reschedule',
+  authorize(UserType.CUSTOMER),
+  validateRequest({ params: rideIdParams, body: rescheduleRideSchema }),
+  bookingsController.reschedule,
 );
 
 bookingsRouter.post(

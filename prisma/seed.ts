@@ -499,6 +499,32 @@ async function main(): Promise<void> {
     update: {},
   });
 
+  await prisma.systemConfiguration.upsert({
+    where: { key: 'scheduled_ride_settings' },
+    create: {
+      key: 'scheduled_ride_settings',
+      value: {
+        enabled: true,
+        minLeadMinutes: 30,
+        maxHoursAhead: 24,
+        dispatchLeadMinutes: 15,
+        offerTimeoutSeconds: 90,
+        arrivalBufferMinutes: 5,
+        freeCancelMinutes: 60,
+        pilotPrepMinutes: 15,
+        quoteTtlSeconds: 900,
+        reminderMinutes: [60, 30, 15],
+        maxReschedules: 3,
+        rescheduleCutoffMinutes: 30,
+        lateCancelFee: 50,
+        allowedCategoryIds: [],
+        allowedZoneIds: [],
+      },
+      description: 'Scheduled ride operational settings (Admin-overridable)',
+    },
+    update: {},
+  });
+
   // Admin — password: Admin@Flyt2026!
   const adminPassword = await argon2.hash('Admin@Flyt2026!', { type: argon2.argon2id });
   const customerRole = await prisma.role.findUniqueOrThrow({ where: { name: 'customer' } });

@@ -187,6 +187,12 @@ export class TripsService {
 
     rideStateService.assertTransition(ride.status, RideStatus.COMPLETED);
 
+    if (ride.rideType === 'SCHEDULED') {
+      void import('../scheduling/scheduled-reminders.service')
+        .then(({ clearRideReminders }) => clearRideReminders(rideId))
+        .catch(() => undefined);
+    }
+
     const finalFare = Number(ride.estimatedFare);
     const paymentMethod =
       input?.paymentMethod ?? ride.paymentMethod ?? PaymentMethod.RAZORPAY;

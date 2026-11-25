@@ -95,4 +95,32 @@ describe('Pilot GPS validation', () => {
     expect(normalizeHeading(360, null)).toBe(0);
     expect(normalizeHeading(undefined, null)).toBeNull();
   });
+
+  it('rejects out-of-order GPS timestamps that would overwrite a newer fix', () => {
+    const previous = {
+      lat: KEOTA.latitude,
+      lng: KEOTA.longitude,
+      recordedAt: new Date(NOW).toISOString(),
+    };
+    const older = evaluateLocationUpdate(
+      {
+        ...KEOTA,
+        latitude: KEOTA.latitude + 0.0001,
+        recordedAt: new Date(NOW - 5_000).toISOString(),
+      },
+      previous,
+      NOW,
+    );
+    expect(older).toMatchObject({ accept: false });
+  });
+
+  it('honours configurable accuracy / speed limits', () => {
+    const tight = evaluateLocationUpdate(
+      { ...KEOTA, accuracyM: 50, recordedAt: new Date(NOW).toISOString() },
+      null,
+      NOW,
+      { maxAccuracyM: 40 },
+    );
+    expect(tight).toMatchObject({ accept: false });
+  });
 });

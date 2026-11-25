@@ -3,6 +3,18 @@ import { RideStatus } from '@prisma/client';
 import { canTransition } from '../../src/common/constants/ride';
 
 describe('Ride state transitions', () => {
+  it('allows SCHEDULED -> SEARCHING', () => {
+    expect(canTransition(RideStatus.SCHEDULED, RideStatus.SEARCHING)).toBe(true);
+  });
+
+  it('allows SCHEDULED -> CANCELLED', () => {
+    expect(canTransition(RideStatus.SCHEDULED, RideStatus.CANCELLED)).toBe(true);
+  });
+
+  it('prevents SCHEDULED -> ACCEPTED without dispatch', () => {
+    expect(canTransition(RideStatus.SCHEDULED, RideStatus.ACCEPTED)).toBe(false);
+  });
+
   it('allows REQUESTED -> SEARCHING', () => {
     expect(canTransition(RideStatus.REQUESTED, RideStatus.SEARCHING)).toBe(true);
   });

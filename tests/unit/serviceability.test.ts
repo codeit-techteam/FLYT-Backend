@@ -43,7 +43,15 @@ describe('service area', () => {
   });
 
   it('cannot disable enforcement in production', () => {
-    loadEnv({ ...base, NODE_ENV: 'production', SERVICE_AREA_ENFORCEMENT: 'false' });
+    loadEnv({
+      ...base,
+      NODE_ENV: 'production',
+      SERVICE_AREA_ENFORCEMENT: 'false',
+      OTP_PROVIDER: 'msg91',
+      MSG91_AUTH_KEY: 'test-msg91',
+      MAPS_PROVIDER: 'google',
+      GOOGLE_MAPS_SERVER_API_KEY: 'test-maps-key',
+    });
     expect(serviceAreaEnforced()).toBe(true);
     expect(checkServiceability(CHENNAI.lat, CHENNAI.lng).serviceable).toBe(false);
     expect(checkServiceability(KOLKATA.lat, KOLKATA.lng).serviceable).toBe(true);

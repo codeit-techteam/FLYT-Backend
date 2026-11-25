@@ -4,7 +4,17 @@ import { connectDatabase, disconnectDatabase } from '../config/database';
 import { connectRedis, disconnectRedis } from '../config/redis';
 import { logger } from '../config/logger';
 import { getBullConnection } from '../infrastructure/queues/connection';
-import { RIDE_QUEUE, ensureRideSearchTimeoutJob } from '../infrastructure/queues/ride.queue';
+import {
+  RIDE_QUEUE,
+  ensureRideSearchTimeoutJob,
+  ensureScheduledDispatchRecoveryJob,
+  ensureImmediateDispatchRecoveryJob,
+  ensureLocationCleanupJob,
+} from '../infrastructure/queues/ride.queue';
+import {
+  recoverDueScheduledDispatches,
+  startScheduledDispatch,
+} from '../modules/scheduling/scheduled-dispatch.service';
 import { PAYMENT_QUEUE } from '../infrastructure/queues/payment.queue';
 import { NOTIFICATION_QUEUE } from '../infrastructure/queues/notification.queue';
 import { SOS_QUEUE } from '../infrastructure/queues/sos.queue';
@@ -46,6 +56,24 @@ async function main(): Promise<void> {
         await dispatchService.expireOffer(job.data.offerId as string);
       } else if (job.name === 'dispatch-retry') {
         await dispatchService.startDispatch(job.data.rideId as string);
+      } else if (job.name === 'scheduled-dispatch') {
+        await startScheduledDispatch(job.data.rideId as string);
+      } else if (job.name === 'schedule-reminder') {
+        const { sendScheduledReminder } = await import(
+          '../modules/scheduling/scheduled-reminders.service'
+        );
+        await sendScheduledReminder({
+          rideId: job.data.rideId as string,
+          customerId: job.data.customerId as string,
+          minutesBefore: Number(job.data.minutesBefore),
+          scheduledPickupAt: job.data.scheduledPickupAt as string,
+        });
+      } else if (job.name === 'scheduled-dispatch-recovery') {
+        const n = await recoverDueScheduledDispatches();
+        if (n > 0) logger.info({ count: n }, 'Recovered due scheduled dispatches');
+      } else if (job.name === 'immediate-dispatch-recovery') {
+        const n = await dispatchService.recoverStuckDispatches();
+        if (n > 0) logger.info({ count: n }, 'Recovered stuck immediate dispatches');
       } else if (job.name === 'search-timeout') {
         const n = await dispatchService.expireStaleSearches();
         if (n > 0) logger.info({ count: n }, 'Expired stale ride searches');
@@ -73,19 +101,56 @@ async function main(): Promise<void> {
     NOTIFICATION_QUEUE,
     async (job) => {
       if (job.name === 'push') {
+        const userId = job.data.userId as string;
         const tokens = await prisma.deviceToken.findMany({
-          where: { userId: job.data.userId as string, isActive: true },
+          where: { userId, isActive: true },
         });
-        if (tokens.length) {
-          await getPushProvider().sendToTokens(
-            tokens.map((t) => t.token),
-            {
-              title: job.data.title as string,
-              body: job.data.body as string,
-              data: job.data.data as Record<string, string> | undefined,
-            },
+        if (!tokens.length) {
+          logger.info(
+            { event: 'PUSH_NO_TOKENS', userId, jobId: job.id },
+            'Push skipped — no active device tokens',
+          );
+          return;
+        }
+        logger.info(
+          {
+            event: 'PUSH_PROVIDER_SEND',
+            userId,
+            jobId: job.id,
+            tokenCount: tokens.length,
+            title: job.data.title,
+          },
+          'Sending push to provider',
+        );
+        const result = await getPushProvider().sendToTokens(
+          tokens.map((t) => t.token),
+          {
+            title: job.data.title as string,
+            body: job.data.body as string,
+            data: job.data.data as Record<string, string> | undefined,
+          },
+        );
+        const invalid = (result as { invalidTokens?: string[] }).invalidTokens ?? [];
+        if (invalid.length) {
+          await prisma.deviceToken.updateMany({
+            where: { token: { in: invalid } },
+            data: { isActive: false },
+          });
+          logger.info(
+            { event: 'PUSH_TOKENS_DEACTIVATED', count: invalid.length, userId },
+            'Deactivated invalid FCM tokens',
           );
         }
+        logger.info(
+          {
+            event: 'PUSH_PROVIDER_ACCEPTED',
+            userId,
+            jobId: job.id,
+            successCount: result.successCount,
+            failedCount: tokens.length - result.successCount,
+          },
+          'Push provider result',
+        );
       }
     },
     { connection },
@@ -220,6 +285,28 @@ async function main(): Promise<void> {
   await ensureHeatmapRepeatableJobs();
   await ensureSurgeRepeatableJobs();
   await ensureRideSearchTimeoutJob();
+  await ensureScheduledDispatchRecoveryJob();
+  await ensureImmediateDispatchRecoveryJob();
+  await ensureLocationCleanupJob();
+
+  // Eager recovery on boot — do not wait for the first 30s tick after a Redis flush.
+  try {
+    const n = await recoverDueScheduledDispatches();
+    if (n > 0) {
+      logger.info({ count: n }, 'Startup scheduled-dispatch recovery completed');
+    }
+  } catch (err) {
+    logger.error({ err }, 'Startup scheduled-dispatch recovery failed');
+  }
+
+  try {
+    const n = await dispatchService.recoverStuckDispatches();
+    if (n > 0) {
+      logger.info({ count: n }, 'Startup immediate-dispatch recovery completed');
+    }
+  } catch (err) {
+    logger.error({ err }, 'Startup immediate-dispatch recovery failed');
+  }
 
   for (const worker of [
     rideWorker,

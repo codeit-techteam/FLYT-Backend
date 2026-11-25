@@ -3,7 +3,9 @@ import {
   PaymentMethod,
   Prisma,
   RideStatus,
+  RideType,
   SafetyAssistanceClosedReason,
+  TimingPreference,
 } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { AppError } from '../../common/errors/AppError';
@@ -25,6 +27,26 @@ import { safetyAssistanceService } from '../safety-assistance/safety-assistance.
 import { rideStateService } from '../rides/ride-state.service';
 import { locationsService } from '../locations/locations.service';
 import { env } from '../../config/env';
+import {
+  assertSchedulingEnabled,
+  assertValidPickupTime,
+  canCancelScheduledFree,
+  computeScheduledDispatchAt,
+  schedulePolicy,
+} from '../scheduling/scheduling.policy';
+import {
+  assertCategoryAllowed,
+  getScheduleSettings,
+} from '../scheduling/schedule-settings.service';
+import {
+  clearRideReminders,
+  scheduleRideReminders,
+} from '../scheduling/scheduled-reminders.service';
+import { enqueuePush } from '../../infrastructure/queues/notification.queue';
+import {
+  cancelScheduledDispatch,
+  enqueueScheduledDispatch,
+} from '../../infrastructure/queues/ride.queue';
 
 const rideDetailInclude = {
   pilot: {
@@ -60,6 +82,9 @@ export class BookingsService {
       mode?: ExperienceMode;
       passenger?: StoredRidePassenger | null;
       idempotencyKey?: string;
+      scheduledPickupAt?: string;
+      timingPreference?: TimingPreference;
+      desiredArrivalAt?: string;
     },
   ) {
     return pricingService.quote({
@@ -70,6 +95,9 @@ export class BookingsService {
       mode: input.mode,
       passenger: input.passenger,
       idempotencyKey: input.idempotencyKey,
+      scheduledPickupAt: input.scheduledPickupAt,
+      timingPreference: input.timingPreference,
+      desiredArrivalAt: input.desiredArrivalAt,
     });
   }
 
@@ -81,6 +109,9 @@ export class BookingsService {
       mode?: ExperienceMode;
       passenger?: StoredRidePassenger | null;
       serviceCategoryCodes?: string[];
+      scheduledPickupAt?: string;
+      timingPreference?: TimingPreference;
+      desiredArrivalAt?: string;
     },
   ) {
     return pricingService.quoteRateCard({
@@ -90,6 +121,9 @@ export class BookingsService {
       mode: input.mode,
       passenger: input.passenger,
       serviceCategoryCodes: input.serviceCategoryCodes,
+      scheduledPickupAt: input.scheduledPickupAt,
+      timingPreference: input.timingPreference,
+      desiredArrivalAt: input.desiredArrivalAt,
     });
   }
 
@@ -101,6 +135,7 @@ export class BookingsService {
       idempotencyKey?: string;
       pickupAddress?: string;
       dropAddress?: string;
+      rideType?: RideType;
     },
   ) {
     if (input.idempotencyKey) {
@@ -166,15 +201,47 @@ export class BookingsService {
       }
     }
 
-    const active = await prisma.ride.findFirst({
-      where: {
-        customerId,
-        status: { in: ACTIVE_RIDE_STATUSES },
-      },
-    });
-    if (active) {
-      throw AppError.conflict('Customer already has an active ride');
+    const isScheduled =
+      input.rideType === RideType.SCHEDULED || quote.scheduledPickupAt != null;
+
+    const scheduleSettings = isScheduled ? await getScheduleSettings() : null;
+    if (isScheduled && scheduleSettings) {
+      assertSchedulingEnabled(scheduleSettings);
+      assertCategoryAllowed(scheduleSettings, quote.serviceCategoryId);
+      if (!quote.scheduledPickupAt) {
+        throw AppError.badRequest(
+          'Scheduled rides require a quote with scheduledPickupAt — request a new fare',
+          { code: 'SCHEDULE_QUOTE_REQUIRED' },
+        );
+      }
+      assertValidPickupTime(quote.scheduledPickupAt);
+    } else {
+      const active = await prisma.ride.findFirst({
+        where: {
+          customerId,
+          status: { in: ACTIVE_RIDE_STATUSES },
+        },
+      });
+      if (active) {
+        throw AppError.conflict('Customer already has an active ride');
+      }
     }
+
+    const scheduledPickupAt = isScheduled ? quote.scheduledPickupAt! : null;
+    const scheduledDispatchAt = scheduledPickupAt
+      ? computeScheduledDispatchAt(
+          scheduledPickupAt,
+          scheduleSettings?.dispatchLeadMinutes,
+        )
+      : null;
+    const desiredArrivalAt =
+      isScheduled && quote.timingPreference === TimingPreference.ARRIVE && scheduledPickupAt
+        ? new Date(
+            scheduledPickupAt.getTime() +
+              Number(quote.durationMinutes) * 60_000 +
+              (quote.arrivalBufferMinutes ?? schedulePolicy().arrivalBufferMinutes) * 60_000,
+          )
+        : null;
 
     let ride;
     try {
@@ -194,13 +261,15 @@ export class BookingsService {
           throw AppError.conflict('Fare quote was already consumed or expired');
         }
 
+        const initialStatus = isScheduled ? RideStatus.SCHEDULED : RideStatus.REQUESTED;
         const created = await tx.ride.create({
           data: {
             rideNumber: generateRideNumber(),
             customerId,
             serviceCategoryId: quote.serviceCategoryId,
             fareQuoteId: quote.id,
-            status: RideStatus.REQUESTED,
+            status: initialStatus,
+            rideType: isScheduled ? RideType.SCHEDULED : RideType.IMMEDIATE,
             mode: quote.mode,
             paymentMethod: input.paymentMethod as PaymentMethod,
             pickupAddress: input.pickupAddress?.trim() || null,
@@ -214,6 +283,18 @@ export class BookingsService {
             estimatedFare: quote.estimatedFare,
             idempotencyKey: input.idempotencyKey,
             statusVersion: 0,
+            scheduledPickupAt,
+            desiredArrivalAt,
+            timingPreference: quote.timingPreference,
+            scheduledDispatchAt,
+            schedulingMetadata: isScheduled
+              ? ({
+                  arrivalBufferMinutes:
+                    quote.arrivalBufferMinutes ?? schedulePolicy().arrivalBufferMinutes,
+                  freeCancelMinutes: schedulePolicy().freeCancelMinutes,
+                  dispatchLeadMinutes: schedulePolicy().dispatchLeadMinutes,
+                } as Prisma.InputJsonValue)
+              : undefined,
             ...(quotedPassenger
               ? { passenger: JSON.parse(JSON.stringify(quotedPassenger)) as Prisma.InputJsonValue }
               : {}),
@@ -223,11 +304,11 @@ export class BookingsService {
         await tx.rideEvent.create({
           data: {
             rideId: created.id,
-            type: RideEventType.RIDE_CREATED,
+            type: isScheduled ? RideEventType.SCHEDULED_CREATED : RideEventType.RIDE_CREATED,
             actorType: 'customer',
             actorId: customerId,
             fromStatus: null,
-            toStatus: RideStatus.REQUESTED,
+            toStatus: initialStatus,
             payload: {
               paymentMethod: input.paymentMethod,
               lockedFare: Number(quote.estimatedFare),
@@ -235,6 +316,9 @@ export class BookingsService {
                 ? Number(quote.breakdown.surgeMultiplier)
                 : 1,
               surgePolicyVersion: quote.surgePolicyVersion,
+              rideType: created.rideType,
+              scheduledPickupAt: scheduledPickupAt?.toISOString() ?? null,
+              scheduledDispatchAt: scheduledDispatchAt?.toISOString() ?? null,
             },
           },
         });
@@ -260,7 +344,49 @@ export class BookingsService {
       rideNumber: ride.rideNumber,
       status: ride.status,
       statusVersion: ride.statusVersion,
+      rideType: ride.rideType,
+      scheduledPickupAt: ride.scheduledPickupAt?.toISOString() ?? null,
     });
+
+    if (isScheduled && scheduledDispatchAt && scheduledPickupAt) {
+      await enqueueScheduledDispatch(ride.id, scheduledDispatchAt);
+      await scheduleRideReminders({
+        rideId: ride.id,
+        customerId,
+        scheduledPickupAt,
+      }).catch((err) => {
+        logger.error({ err, rideId: ride.id }, 'Failed to enqueue schedule reminders');
+      });
+      await enqueuePush({
+        userId: customerId,
+        title: 'SCHEDULED RIDE',
+        body: `Your ride is booked for ${scheduledPickupAt.toLocaleString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        })}.`,
+        data: {
+          type: 'scheduled_created',
+          rideId: ride.id,
+        },
+        idempotencyKey: `scheduled:created:${ride.id}`,
+      }).catch(() => undefined);
+      logger.info(
+        {
+          event: 'SCHEDULED_RIDE_CREATED',
+          rideId: ride.id,
+          customerId,
+          scheduledPickupAt: scheduledPickupAt.toISOString(),
+          scheduledDispatchAt: scheduledDispatchAt.toISOString(),
+        },
+        'Scheduled ride created — dispatch deferred',
+      );
+      getSocketGateway()?.emitToCustomer(customerId, 'customer:scheduled:created', {
+        rideId: ride.id,
+        scheduledPickupAt: scheduledPickupAt.toISOString(),
+      });
+      return this.getRide(ride.id, customerId, 'customer');
+    }
 
     setImmediate(() => {
       void import('../heatmap/services/heatmap-demand.service')
@@ -319,7 +445,8 @@ export class BookingsService {
       cursor?: string;
       limit?: number;
       status?: RideStatus;
-      statusGroup?: 'all' | 'completed' | 'cancelled';
+      rideType?: RideType;
+      statusGroup?: 'all' | 'completed' | 'cancelled' | 'scheduled';
     } = {},
   ) {
     const limit = Math.min(Math.max(opts.limit ?? 20, 1), 50);
@@ -344,11 +471,25 @@ export class BookingsService {
       statusFilter = { status: { in: COMPLETED_GROUP } };
     } else if (opts.statusGroup === 'cancelled') {
       statusFilter = { status: { in: CANCELLED_GROUP } };
+    } else if (opts.statusGroup === 'scheduled') {
+      statusFilter = {
+        rideType: RideType.SCHEDULED,
+        status: {
+          in: [
+            RideStatus.SCHEDULED,
+            RideStatus.SEARCHING,
+            RideStatus.OFFERED,
+            RideStatus.ACCEPTED,
+            RideStatus.ARRIVED,
+          ],
+        },
+      };
     }
 
     const rides = await prisma.ride.findMany({
       where: {
         customerId,
+        ...(opts.rideType && opts.statusGroup !== 'scheduled' ? { rideType: opts.rideType } : {}),
         ...statusFilter,
       },
       include: {
@@ -613,6 +754,25 @@ export class BookingsService {
     }
 
     const statusAtCancel = ride.status;
+    const scheduleSettings =
+      ride.rideType === RideType.SCHEDULED ? await getScheduleSettings() : null;
+    const feeAmount =
+      ride.rideType === RideType.SCHEDULED &&
+      ride.scheduledPickupAt &&
+      cancelledBy === CancelledBy.CUSTOMER &&
+      scheduleSettings &&
+      !canCancelScheduledFree(
+        ride.scheduledPickupAt,
+        new Date(),
+        scheduleSettings.freeCancelMinutes,
+      )
+        ? scheduleSettings.lateCancelFee
+        : 0;
+
+    if (ride.rideType === RideType.SCHEDULED) {
+      await cancelScheduledDispatch(rideId);
+      await clearRideReminders(rideId);
+    }
 
     await prisma.$transaction(async (tx) => {
       const result = await rideStateService.transitionInTx(tx, {
@@ -628,7 +788,7 @@ export class BookingsService {
           id: actor.adminId ?? actor.pilotId ?? actor.customerId,
         },
         eventType: RideEventType.RIDE_CANCELLED,
-        payload: { ...reason, statusAtCancel, cancelledBy },
+        payload: { ...reason, statusAtCancel, cancelledBy, feeAmount },
         data: {
           startOtpHash: null,
           startOtpExpiresAt: null,
@@ -647,7 +807,7 @@ export class BookingsService {
             statusAtCancel,
             reasonCode: reason?.reasonCode,
             reasonText: reason?.reasonText,
-            feeAmount: 0,
+            feeAmount,
           },
           update: {},
         });
@@ -707,7 +867,203 @@ export class BookingsService {
       SafetyAssistanceClosedReason.RIDE_CANCELLED,
     );
 
+    if (ride.rideType === RideType.SCHEDULED) {
+      void enqueuePush({
+        userId: ride.customerId,
+        title: 'SCHEDULED RIDE',
+        body: 'Your scheduled ride was cancelled.',
+        data: { type: 'scheduled_cancelled', rideId },
+        idempotencyKey: `scheduled:cancelled:${rideId}:${statusAtCancel}`,
+      }).catch(() => undefined);
+
+      if (ride.pilotId) {
+        const pilot = await prisma.pilot.findUnique({
+          where: { id: ride.pilotId },
+          select: { userId: true },
+        });
+        if (pilot?.userId) {
+          void enqueuePush({
+            userId: pilot.userId,
+            title: 'SCHEDULED RIDE',
+            body: 'A scheduled ride assigned to you was cancelled.',
+            data: { type: 'scheduled_cancelled', rideId },
+            idempotencyKey: `scheduled:cancelled:pilot:${rideId}`,
+          }).catch(() => undefined);
+        }
+      }
+    }
+
     return this.getRide(rideId);
+  }
+
+  /**
+   * Reschedule a future booking: consume a new scheduled quote, replace dispatch job.
+   * Only allowed while still in SCHEDULED (before dispatch starts).
+   */
+  async rescheduleRide(
+    rideId: string,
+    customerId: string,
+    input: {
+      quoteId: string;
+      note?: string;
+    },
+  ) {
+    const scheduleSettings = await getScheduleSettings();
+    assertSchedulingEnabled(scheduleSettings);
+    const ride = await prisma.ride.findUnique({ where: { id: rideId } });
+    if (!ride) throw AppError.notFound('Ride not found');
+    if (ride.customerId !== customerId) throw AppError.forbidden();
+    if (ride.rideType !== RideType.SCHEDULED || ride.status !== RideStatus.SCHEDULED) {
+      throw AppError.conflict(
+        'Only upcoming scheduled rides can be rescheduled',
+        'INVALID_STATE_TRANSITION',
+      );
+    }
+
+    const meta =
+      typeof ride.schedulingMetadata === 'object' && ride.schedulingMetadata
+        ? (ride.schedulingMetadata as { rescheduleCount?: number })
+        : {};
+    const rescheduleCount = Number(meta.rescheduleCount ?? 0);
+    if (rescheduleCount >= scheduleSettings.maxReschedules) {
+      throw AppError.badRequest(
+        `Maximum of ${scheduleSettings.maxReschedules} reschedules reached`,
+        { code: 'SCHEDULE_MAX_RESCHEDULES' },
+      );
+    }
+    if (ride.scheduledPickupAt) {
+      const cutoffMs = scheduleSettings.rescheduleCutoffMinutes * 60_000;
+      if (ride.scheduledPickupAt.getTime() - Date.now() < cutoffMs) {
+        throw AppError.badRequest(
+          `Reschedule is not allowed within ${scheduleSettings.rescheduleCutoffMinutes} minutes of pickup`,
+          { code: 'SCHEDULE_RESCHEDULE_CUTOFF' },
+        );
+      }
+    }
+
+    const quote = await prisma.fareQuote.findUnique({
+      where: { id: input.quoteId },
+      include: { breakdown: true, ride: true },
+    });
+    if (!quote || quote.customerId !== customerId) {
+      throw AppError.notFound('Fare quote not found');
+    }
+    if (!quote.scheduledPickupAt) {
+      throw AppError.badRequest('Reschedule requires a scheduled fare quote', {
+        code: 'SCHEDULE_QUOTE_REQUIRED',
+      });
+    }
+    if (quote.status === 'EXPIRED' || quote.expiresAt < new Date()) {
+      throw AppError.badRequest('Fare quote has expired — request a new fare');
+    }
+    if (quote.status === 'ACCEPTED' || quote.ride) {
+      throw AppError.conflict('Fare quote was already used');
+    }
+    assertCategoryAllowed(scheduleSettings, quote.serviceCategoryId);
+    assertValidPickupTime(quote.scheduledPickupAt);
+
+    const scheduledDispatchAt = computeScheduledDispatchAt(
+      quote.scheduledPickupAt,
+      scheduleSettings.dispatchLeadMinutes,
+    );
+    const previousPickup = ride.scheduledPickupAt;
+
+    await cancelScheduledDispatch(rideId);
+    await clearRideReminders(rideId);
+
+    await prisma.$transaction(async (tx) => {
+      const consumed = await tx.fareQuote.updateMany({
+        where: {
+          id: quote.id,
+          status: 'ACTIVE',
+          expiresAt: { gt: new Date() },
+        },
+        data: { status: 'ACCEPTED', acceptedAt: new Date() },
+      });
+      if (consumed.count !== 1) {
+        throw AppError.conflict('Fare quote was already consumed or expired');
+      }
+
+      if (ride.fareQuoteId) {
+        await tx.fareQuote.updateMany({
+          where: { id: ride.fareQuoteId, status: 'ACCEPTED' },
+          data: { status: 'SUPERSEDED' },
+        });
+      }
+
+      await tx.ride.update({
+        where: { id: rideId },
+        data: {
+          fareQuoteId: quote.id,
+          serviceCategoryId: quote.serviceCategoryId,
+          mode: quote.mode,
+          pickupLat: quote.pickupLat,
+          pickupLng: quote.pickupLng,
+          dropLat: quote.dropLat,
+          dropLng: quote.dropLng,
+          distanceKm: quote.distanceKm,
+          durationMinutes: quote.durationMinutes,
+          estimatedFare: quote.estimatedFare,
+          scheduledPickupAt: quote.scheduledPickupAt,
+          timingPreference: quote.timingPreference,
+          scheduledDispatchAt,
+          dispatchStartedAt: null,
+          schedulingMetadata: {
+            ...(typeof ride.schedulingMetadata === 'object' && ride.schedulingMetadata
+              ? (ride.schedulingMetadata as object)
+              : {}),
+            note: input.note,
+            previousPickupAt: previousPickup?.toISOString() ?? null,
+            rescheduledAt: new Date().toISOString(),
+            rescheduleCount: rescheduleCount + 1,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.rideEvent.create({
+        data: {
+          rideId,
+          type: RideEventType.SCHEDULED_RESCHEDULED,
+          actorType: 'customer',
+          actorId: customerId,
+          fromStatus: RideStatus.SCHEDULED,
+          toStatus: RideStatus.SCHEDULED,
+          payload: {
+            previousPickupAt: previousPickup?.toISOString() ?? null,
+            scheduledPickupAt: quote.scheduledPickupAt!.toISOString(),
+            scheduledDispatchAt: scheduledDispatchAt.toISOString(),
+            quoteId: quote.id,
+            rescheduleCount: rescheduleCount + 1,
+          },
+        },
+      });
+    });
+
+    await enqueueScheduledDispatch(rideId, scheduledDispatchAt);
+    await scheduleRideReminders({
+      rideId,
+      customerId,
+      scheduledPickupAt: quote.scheduledPickupAt!,
+    });
+
+    void enqueuePush({
+      userId: customerId,
+      title: 'SCHEDULED RIDE',
+      body: `Your ride was rescheduled to ${quote.scheduledPickupAt!.toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      })}.`,
+      data: { type: 'scheduled_rescheduled', rideId },
+      idempotencyKey: `scheduled:rescheduled:${rideId}:${quote.scheduledPickupAt!.toISOString()}`,
+    }).catch(() => undefined);
+
+    getSocketGateway()?.emitToCustomer(customerId, 'customer:scheduled:updated', {
+      rideId,
+      scheduledPickupAt: quote.scheduledPickupAt!.toISOString(),
+    });
+
+    return this.getRide(rideId, customerId, 'customer');
   }
 
   private assertRideAccess(

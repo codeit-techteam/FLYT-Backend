@@ -37,7 +37,16 @@ export class FirebasePushProvider implements PushProvider {
     );
 
     if (!response.ok) {
-      logger.error({ status: response.status }, 'FCM send failed');
+      const errBody = await response.text().catch(() => '');
+      logger.error({ status: response.status, body: errBody.slice(0, 400) }, 'FCM send failed');
+      if (
+        response.status === 404 ||
+        errBody.includes('UNREGISTERED') ||
+        errBody.includes('INVALID_ARGUMENT') ||
+        errBody.includes('NOT_FOUND')
+      ) {
+        throw new Error('UNREGISTERED');
+      }
       throw new AppError('Push notification failed', 502, 'INTERNAL_ERROR');
     }
 
@@ -45,17 +54,28 @@ export class FirebasePushProvider implements PushProvider {
     return { messageId: data.name ?? randomUUID() };
   }
 
-  async sendToTokens(tokens: string[], payload: PushPayload): Promise<{ successCount: number }> {
+  async sendToTokens(
+    tokens: string[],
+    payload: PushPayload,
+  ): Promise<{ successCount: number; invalidTokens?: string[] }> {
     let successCount = 0;
+    const invalidTokens: string[] = [];
     for (const token of tokens) {
       try {
         await this.sendToToken(token, payload);
         successCount += 1;
-      } catch {
-        // continue
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          msg.includes('UNREGISTERED') ||
+          msg.includes('INVALID_ARGUMENT') ||
+          msg.includes('NOT_FOUND')
+        ) {
+          invalidTokens.push(token);
+        }
       }
     }
-    return { successCount };
+    return { successCount, invalidTokens };
   }
 
   private async getAccessToken(): Promise<string> {

@@ -54,7 +54,8 @@ const envSchema = z.object({
   FIREBASE_PROJECT_ID: z.string().optional().default(''),
   FIREBASE_CLIENT_EMAIL: z.string().optional().default(''),
   FIREBASE_PRIVATE_KEY: z.string().optional().default(''),
-  PUSH_PROVIDER: z.enum(['development', 'firebase']).default('development'),
+  /** development = log only; firebase = FCM + Expo composite; expo = Expo Push (+ log for native). */
+  PUSH_PROVIDER: z.enum(['development', 'firebase', 'expo']).default('development'),
 
   R2_ACCOUNT_ID: z.string().optional().default(''),
   R2_ACCESS_KEY_ID: z.string().optional().default(''),
@@ -65,17 +66,44 @@ const envSchema = z.object({
   STORAGE_PROVIDER: z.enum(['development', 'r2']).default('development'),
 
   MATCHING_RADIUS_METERS: z.coerce.number().positive().default(5000),
+  /** Optional stepwise expansion when no candidates (capped by MATCH_MAX_RADIUS_METERS). */
+  MATCH_RADIUS_EXPANSION_STEP_METERS: z.coerce.number().positive().default(1000),
+  MATCH_MAX_RADIUS_METERS: z.coerce.number().positive().default(10000),
   MATCHING_WEIGHT_ETA: z.coerce.number().default(0.4),
   MATCHING_WEIGHT_DISTANCE: z.coerce.number().default(0.2),
   MATCHING_WEIGHT_ELIGIBILITY: z.coerce.number().default(0.15),
   MATCHING_WEIGHT_AVAILABILITY: z.coerce.number().default(0.15),
   MATCHING_WEIGHT_QUALITY: z.coerce.number().default(0.1),
+  /** Soft ranking only; hard eligibility is SQL. Default 0 preserves ETA-first Standard behavior. */
+  MATCHING_WEIGHT_FRESHNESS: z.coerce.number().default(0),
+  /**
+   * When false, matching fails the candidate ETA if Routes API is down (no haversine).
+   * Default true so a Maps blip does not empty the candidate set.
+   */
+  MATCHING_ALLOW_HAVERSINE_ETA_FALLBACK: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
   DISPATCH_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   DISPATCH_MAX_RETRIES: z.coerce.number().int().positive().default(5),
   /** Wall-clock limit for a ride to stay in REQUESTED/SEARCHING/OFFERED before NO_PILOT_FOUND. */
   DISPATCH_SEARCH_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(180),
   DISPATCH_RETRY_DELAY_SECONDS: z.coerce.number().int().positive().default(5),
+  /** Seconds before a stuck SEARCHING/REQUESTED ride (no pending offer) is re-dispatched. */
+  DISPATCH_RECOVERY_STALE_SECONDS: z.coerce.number().int().positive().default(20),
+  /** Fresh GPS (matching / ranking). */
+  LOCATION_FRESH_SECONDS: z.coerce.number().int().positive().default(15),
+  /** Degraded but still matchable when LOCATION_MATCH_ALLOW_DEGRADED=true. */
+  LOCATION_DEGRADED_SECONDS: z.coerce.number().int().positive().default(30),
+  /** Absolute stale cutoff — pilots older than this are excluded from matching. */
   LOCATION_STALE_SECONDS: z.coerce.number().int().positive().default(60),
+  LOCATION_MATCH_ALLOW_DEGRADED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  LOCATION_MAX_ACCURACY_METERS: z.coerce.number().positive().default(1000),
+  LOCATION_MAX_SPEED_MPS: z.coerce.number().positive().default(55),
+  LOCATION_MAX_FIX_AGE_MS: z.coerce.number().int().positive().default(120_000),
 
   /** Verified DOB minimum age for Silver Mode (backend-authoritative). */
   SILVER_MIN_AGE_YEARS: z.coerce.number().int().min(50).max(100).default(60),
@@ -95,6 +123,39 @@ const envSchema = z.object({
   DEFAULT_COMMISSION_PERCENT: z.coerce.number().min(0).max(100).default(20),
   /** Fare quote lock TTL (seconds). Spec target 2–5 minutes. */
   FARE_QUOTE_TTL_SECONDS: z.coerce.number().int().min(60).max(600).default(300),
+  /** Longer TTL for scheduled-ride fare quotes. */
+  SCHEDULE_FARE_QUOTE_TTL_SECONDS: z.coerce.number().int().min(60).max(1800).default(900),
+  SCHEDULE_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  SCHEDULE_MIN_LEAD_MINUTES: z.coerce.number().int().min(5).max(180).default(30),
+  SCHEDULE_MAX_HOURS_AHEAD: z.coerce.number().int().min(1).max(168).default(24),
+  /** Start dispatch this many minutes before scheduled pickup. */
+  SCHEDULE_DISPATCH_LEAD_MINUTES: z.coerce.number().int().min(5).max(60).default(15),
+  /** Pilot acceptance window for scheduled offers (seconds). */
+  SCHEDULE_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(90),
+  /** Extra buffer subtracted when customer chooses Arrive-by timing. */
+  SCHEDULE_ARRIVAL_BUFFER_MINUTES: z.coerce.number().int().min(0).max(30).default(5),
+  SCHEDULE_FREE_CANCEL_MINUTES: z.coerce.number().int().min(0).max(240).default(60),
+  /** Preparation buffer used for pilot schedule-conflict checks (minutes). */
+  SCHEDULE_PILOT_PREP_MINUTES: z.coerce.number().int().min(0).max(60).default(15),
+  /** Comma-separated reminder offsets in minutes before pickup (e.g. 60,30,15). */
+  SCHEDULE_REMINDER_MINUTES: z
+    .string()
+    .default('60,30,15')
+    .transform((v) =>
+      v
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => b - a),
+    ),
+  SCHEDULE_MAX_RESCHEDULES: z.coerce.number().int().min(0).max(20).default(3),
+  /** Minutes before pickup after which reschedule is blocked. */
+  SCHEDULE_RESCHEDULE_CUTOFF_MINUTES: z.coerce.number().int().min(0).max(240).default(30),
+  /** Flat late-cancel fee (INR) when free-cancel window has passed. 0 disables. */
+  SCHEDULE_LATE_CANCEL_FEE: z.coerce.number().min(0).max(5000).default(50),
   /** Demand-based surge pricing master switch (policies still required). */
   SURGE_PRICING_ENABLED: z
     .enum(['true', 'false'])
@@ -171,14 +232,34 @@ export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
   }
 
   if (parsed.data.NODE_ENV === 'production') {
+    if (parsed.data.OTP_PROVIDER === 'development') {
+      throw new Error('OTP_PROVIDER=development is not allowed in production (use msg91)');
+    }
     if (parsed.data.OTP_PROVIDER === 'msg91' && !parsed.data.MSG91_AUTH_KEY) {
       throw new Error('MSG91_AUTH_KEY is required when OTP_PROVIDER=msg91 in production');
+    }
+    if (parsed.data.MAPS_PROVIDER !== 'google') {
+      throw new Error('MAPS_PROVIDER=google is required in production');
+    }
+    const mapsKey =
+      parsed.data.GOOGLE_MAPS_SERVER_API_KEY || parsed.data.GOOGLE_MAPS_API_KEY || '';
+    if (!mapsKey) {
+      throw new Error('GOOGLE_MAPS_SERVER_API_KEY (or GOOGLE_MAPS_API_KEY) is required in production');
     }
     if (parsed.data.PAYMENT_PROVIDER === 'razorpay' && !parsed.data.RAZORPAY_KEY_ID) {
       throw new Error('RAZORPAY credentials required when PAYMENT_PROVIDER=razorpay in production');
     }
     if (parsed.data.VOICE_PROVIDER === 'exotel' && !parsed.data.EXOTEL_SID) {
       throw new Error('EXOTEL credentials required when VOICE_PROVIDER=exotel in production');
+    }
+    if (parsed.data.LOCATION_DEGRADED_SECONDS > parsed.data.LOCATION_STALE_SECONDS) {
+      throw new Error('LOCATION_DEGRADED_SECONDS must be <= LOCATION_STALE_SECONDS');
+    }
+    if (parsed.data.LOCATION_FRESH_SECONDS > parsed.data.LOCATION_DEGRADED_SECONDS) {
+      throw new Error('LOCATION_FRESH_SECONDS must be <= LOCATION_DEGRADED_SECONDS');
+    }
+    if (parsed.data.MATCHING_RADIUS_METERS > parsed.data.MATCH_MAX_RADIUS_METERS) {
+      throw new Error('MATCHING_RADIUS_METERS must be <= MATCH_MAX_RADIUS_METERS');
     }
   }
 

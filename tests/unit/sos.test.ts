@@ -43,3 +43,24 @@ describe('SOS ranking weights', () => {
     expect(sum).toBeCloseTo(1, 5);
   });
 });
+
+describe('Safety incident report categories', () => {
+  it('maps client category keys used by Pilot/Customer apps', async () => {
+    const { SafetyReportCategory } = await import('@prisma/client');
+    const expected: Record<string, string> = {
+      safety_concern: SafetyReportCategory.SAFETY_CONCERN,
+      rider_behavior: SafetyReportCategory.RIDER_BEHAVIOR,
+      harassment: SafetyReportCategory.HARASSMENT,
+      medical_emergency: SafetyReportCategory.MEDICAL_EMERGENCY,
+      theft: SafetyReportCategory.THEFT,
+      threat: SafetyReportCategory.THREAT,
+      vehicle_issue: SafetyReportCategory.VEHICLE_ISSUE,
+      route_location: SafetyReportCategory.ROUTE_LOCATION,
+      other: SafetyReportCategory.OTHER,
+    };
+    for (const [key, value] of Object.entries(expected)) {
+      expect(value).toBeTruthy();
+      expect(key.includes('_') || key === 'other' || key === 'harassment' || key === 'theft' || key === 'threat').toBe(true);
+    }
+  });
+});

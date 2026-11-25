@@ -34,9 +34,11 @@ Customer/Pilot SOS trigger
 | Area | Prefix |
 |------|--------|
 | User SOS | `/api/v1/sos` |
+| Safety incident reports | `/api/v1/sos/reports` |
 | Legacy customer SOS | `/api/v1/safety/sos` → delegates |
 | Pilot responder | `/api/v1/pilot/sos-responder` |
 | Admin | `/api/v1/admin/sos` |
+| Admin report intake | `/api/v1/admin/sos/reports` |
 
 ## Socket rooms
 

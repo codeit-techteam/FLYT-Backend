@@ -10,6 +10,8 @@ import { sosAdminService } from './sos-admin.service';
 import { sosCompensationService } from './sos-compensation.service';
 import { sosDispatchService } from './sos-dispatch.service';
 import { sosResponderService } from './sos-responder.service';
+import { safetyReportsService } from './safety-reports.service';
+import { SafetyReportStatus } from '@prisma/client';
 
 const locationBody = z.object({
   latitude: z.number().min(-90).max(90).optional(),
@@ -188,6 +190,79 @@ sosRouter.post(
   },
 );
 
+const reportBody = z.object({
+  category: z.string().min(1).max(64),
+  description: z.string().min(10).max(4000),
+  rideId: z.string().uuid().optional(),
+  tripId: z.string().uuid().optional(),
+  occurredAt: z.string().datetime().optional(),
+  preferredContactMethod: z.enum(['phone', 'email', 'in_app']).optional(),
+  evidenceUri: z.string().min(1).max(2048).optional(),
+  latitude: z.number().min(-90).max(90).optional(),
+  longitude: z.number().min(-180).max(180).optional(),
+  accuracy: z.number().positive().max(5000).optional(),
+  idempotencyKey: z.string().max(128).optional(),
+});
+
+sosRouter.post(
+  '/reports',
+  authorize(UserType.CUSTOMER, UserType.PILOT),
+  validateRequest({ body: reportBody }),
+  async (req, res, next) => {
+    try {
+      if (!req.user) throw AppError.forbidden();
+      const headerIdempotency = req.header('Idempotency-Key') ?? undefined;
+      const result = await safetyReportsService.create({
+        userId: req.user.id,
+        userType: req.user.userType as 'CUSTOMER' | 'PILOT',
+        customerId: req.user.customerId,
+        pilotId: req.user.pilotId,
+        category: req.body.category,
+        description: req.body.description,
+        rideId: req.body.rideId ?? req.body.tripId,
+        occurredAt: req.body.occurredAt,
+        preferredContactMethod: req.body.preferredContactMethod,
+        evidenceUri: req.body.evidenceUri,
+        latitude: req.body.latitude,
+        longitude: req.body.longitude,
+        accuracy: req.body.accuracy,
+        idempotencyKey: req.body.idempotencyKey ?? headerIdempotency,
+      });
+      sendSuccess(res, result.report, result.duplicated ? 200 : 201);
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+sosRouter.get('/reports', authorize(UserType.CUSTOMER, UserType.PILOT), async (req, res, next) => {
+  try {
+    if (!req.user) throw AppError.forbidden();
+    sendSuccess(
+      res,
+      await safetyReportsService.listForUser(req.user.id, {
+        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        offset: req.query.offset ? Number(req.query.offset) : undefined,
+      }),
+    );
+  } catch (error) {
+    next(error);
+  }
+});
+
+sosRouter.get(
+  '/reports/:reportId',
+  authorize(UserType.CUSTOMER, UserType.PILOT),
+  async (req, res, next) => {
+    try {
+      if (!req.user) throw AppError.forbidden();
+      sendSuccess(res, await safetyReportsService.getForUser(req.params.reportId!, req.user.id));
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
 sosRouter.get(
   '/:incidentId',
   authorize(UserType.CUSTOMER, UserType.PILOT, UserType.ADMIN),
@@ -325,7 +400,9 @@ pilotSosResponderRouter.use(authenticate, authorize(UserType.PILOT));
 pilotSosResponderRouter.post('/opt-in', async (req, res, next) => {
   try {
     if (!req.user?.pilotId) throw AppError.forbidden();
-    sendSuccess(res, await sosResponderService.optIn(req.user.pilotId));
+    // Persist opt-in then return the full status payload so clients avoid a second round-trip.
+    await sosResponderService.optIn(req.user.pilotId);
+    sendSuccess(res, await sosResponderService.getStatus(req.user.pilotId));
   } catch (error) {
     next(error);
   }
@@ -334,7 +411,8 @@ pilotSosResponderRouter.post('/opt-in', async (req, res, next) => {
 pilotSosResponderRouter.post('/opt-out', async (req, res, next) => {
   try {
     if (!req.user?.pilotId) throw AppError.forbidden();
-    sendSuccess(res, await sosResponderService.optOut(req.user.pilotId));
+    await sosResponderService.optOut(req.user.pilotId);
+    sendSuccess(res, await sosResponderService.getStatus(req.user.pilotId));
   } catch (error) {
     next(error);
   }
@@ -681,6 +759,58 @@ adminSosRouter.post(
           req.user.id,
           req.body.reason,
         ),
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+adminSosRouter.get('/reports', async (req, res, next) => {
+  try {
+    const status = req.query.status
+      ? (String(req.query.status).toUpperCase() as SafetyReportStatus)
+      : undefined;
+    if (status && !Object.values(SafetyReportStatus).includes(status)) {
+      throw AppError.badRequest('Invalid report status filter');
+    }
+    sendSuccess(
+      res,
+      await safetyReportsService.listForAdmin({
+        status,
+        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        offset: req.query.offset ? Number(req.query.offset) : undefined,
+      }),
+    );
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminSosRouter.post(
+  '/reports/:reportId/status',
+  validateRequest({
+    body: z.object({
+      status: z.enum([
+        'SUBMITTED',
+        'UNDER_REVIEW',
+        'NEEDS_INFO',
+        'RESOLVED',
+        'CLOSED',
+        'REJECTED',
+      ]),
+      adminNotes: z.string().max(2000).optional(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      if (!req.user) throw AppError.forbidden();
+      sendSuccess(
+        res,
+        await safetyReportsService.updateStatus(req.params.reportId!, req.user.id, {
+          status: req.body.status as SafetyReportStatus,
+          adminNotes: req.body.adminNotes,
+        }),
       );
     } catch (error) {
       next(error);

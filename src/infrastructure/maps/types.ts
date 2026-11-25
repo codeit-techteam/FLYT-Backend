@@ -46,9 +46,14 @@ export interface GeocodeResult {
   country?: string;
 }
 
+export interface GetRouteOptions {
+  /** Future departure for traffic-aware scheduled quotes when the provider supports it. */
+  departureTime?: Date;
+}
+
 export interface MapsProvider {
   readonly name: string;
-  getRoute(origin: LatLng, destination: LatLng): Promise<RouteResult>;
+  getRoute(origin: LatLng, destination: LatLng, options?: GetRouteOptions): Promise<RouteResult>;
   getDistanceMatrix(
     origins: LatLng[],
     destinations: LatLng[],

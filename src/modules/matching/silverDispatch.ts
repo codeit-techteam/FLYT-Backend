@@ -38,7 +38,7 @@ export function matchingWeightsForMode(mode: ExperienceMode | string): MatchingW
     eligibility: e.MATCHING_WEIGHT_ELIGIBILITY,
     availability: e.MATCHING_WEIGHT_AVAILABILITY,
     quality: e.MATCHING_WEIGHT_QUALITY,
-    freshness: 0,
+    freshness: e.MATCHING_WEIGHT_FRESHNESS,
   };
 }
 

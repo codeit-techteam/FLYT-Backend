@@ -12,7 +12,11 @@ import type {
 export class DevelopmentMapsProvider implements MapsProvider {
   readonly name = 'development';
 
-  async getRoute(origin: LatLng, destination: LatLng): Promise<RouteResult> {
+  async getRoute(
+    origin: LatLng,
+    destination: LatLng,
+    _options?: { departureTime?: Date },
+  ): Promise<RouteResult> {
     const distanceMeters = haversineMeters(origin, destination);
     // Assume average urban speed ~25 km/h
     const durationSeconds = Math.max(60, Math.round((distanceMeters / 1000 / 25) * 3600));

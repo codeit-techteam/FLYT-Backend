@@ -26,7 +26,11 @@ export class GoogleMapsProvider implements MapsProvider {
     return googleMapsServerApiKey();
   }
 
-  async getRoute(origin: LatLng, destination: LatLng): Promise<RouteResult> {
+  async getRoute(
+    origin: LatLng,
+    destination: LatLng,
+    options?: { departureTime?: Date },
+  ): Promise<RouteResult> {
     if (!this.key) {
       throw AppError.badRequest('Google Maps server key is not configured', { code: 'MAPS_UNAVAILABLE' });
     }
@@ -35,6 +39,12 @@ export class GoogleMapsProvider implements MapsProvider {
     const timeout = setTimeout(() => controller.abort(), 10_000);
 
     try {
+      const departure = options?.departureTime;
+      const useFutureDeparture =
+        departure instanceof Date &&
+        !Number.isNaN(departure.getTime()) &&
+        departure.getTime() > Date.now() + 60_000;
+
       const response = await fetch(ROUTES_URL, {
         method: 'POST',
         headers: {
@@ -53,6 +63,9 @@ export class GoogleMapsProvider implements MapsProvider {
           polylineQuality: 'OVERVIEW',
           languageCode: 'en',
           regionCode: 'IN',
+          ...(useFutureDeparture
+            ? { departureTime: departure.toISOString() }
+            : {}),
         }),
         signal: controller.signal,
       });
