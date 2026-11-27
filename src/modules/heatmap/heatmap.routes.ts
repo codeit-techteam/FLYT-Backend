@@ -6,8 +6,21 @@ import { validateRequest } from '../../common/middleware/validateRequest';
 import { AppError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/utils/response';
 import { heatmapService } from './services/heatmap.service';
-import { HEATMAP_SUPPORTED_RESOLUTIONS } from './heatmap.constants';
+import {
+  HEATMAP_CONFIG_WRITE_ROLES,
+  HEATMAP_SUPPORTED_RESOLUTIONS,
+} from './heatmap.constants';
+import {
+  getHeatmapConfigView,
+  listHeatmapConfigHistory,
+  previewHeatmapConfiguration,
+  resetHeatmapConfiguration,
+  rollbackHeatmapConfiguration,
+  saveHeatmapConfiguration,
+  effectiveHeatmapConfiguration,
+} from './services/heatmap-config.service';
 import { resolveCityIdFromBounds } from '../geo/cities';
+import { prisma } from '../../config/database';
 
 const boundsSchema = z.object({
   northEast: z.object({
@@ -23,6 +36,7 @@ const boundsSchema = z.object({
 const initialQuery = z.object({
   cityId: z.string().min(1).max(64).optional(),
   categoryId: z.string().uuid(),
+  zoneId: z.string().uuid().optional(),
   resolution: z.coerce.number().int().optional(),
   neLat: z.coerce.number().optional(),
   neLng: z.coerce.number().optional(),
@@ -61,6 +75,7 @@ heatmapRouter.get(
         await heatmapService.getInitial({
           cityId: q.cityId,
           categoryId: q.categoryId,
+          zoneId: q.zoneId,
           bounds,
           resolution: q.resolution,
         }),
@@ -108,6 +123,7 @@ heatmapRouter.get(
       const payload = await heatmapService.getInitial({
         cityId: q.cityId,
         categoryId: q.categoryId,
+        zoneId: q.zoneId,
         bounds,
         resolution: q.resolution,
       });
@@ -280,35 +296,125 @@ export const heatmapAdminRouter = Router();
 
 heatmapAdminRouter.use(authenticate, authorize(UserType.ADMIN));
 
-heatmapAdminRouter.get('/configuration', async (req, res, next) => {
-  try {
-    sendSuccess(res, await heatmapService.listConfigurations(req.query.cityId as string | undefined));
-  } catch (error) {
-    next(error);
-  }
+const configScope = z.object({
+  scope: z.enum(['GLOBAL', 'CITY', 'ZONE', 'CATEGORY']),
+  cityId: z.string().min(1).max(64).nullable().optional(),
+  zoneId: z.string().uuid().nullable().optional(),
+  categoryId: z.string().uuid().nullable().optional(),
 });
 
-heatmapAdminRouter.post(
+const configPatch = z.object({
+  resolution: z.number().int().nullable().optional(),
+  demandWindowSeconds: z.number().int().nullable().optional(),
+  pilotFreshnessSeconds: z.number().int().nullable().optional(),
+  greenThreshold: z.number().nullable().optional(),
+  yellowThreshold: z.number().nullable().optional(),
+  orangeThreshold: z.number().nullable().optional(),
+  redThreshold: z.number().nullable().optional(),
+  zeroSupplyIntensity: z.enum(['GREY', 'GREEN', 'YELLOW', 'ORANGE', 'RED']).nullable().optional(),
+  emaAlpha: z.number().nullable().optional(),
+  hysteresisMargin: z.number().nullable().optional(),
+  broadcastIntervalMs: z.number().int().nullable().optional(),
+  snapshotIntervalSeconds: z.number().int().nullable().optional(),
+  enabled: z.boolean().nullable().optional(),
+});
+
+function configPatchFromBody(body: z.infer<typeof configPatch>) {
+  return Object.fromEntries(
+    Object.entries(body).filter(([, value]) => value !== undefined),
+  );
+}
+
+heatmapAdminRouter.get(
+  '/configuration/effective',
+  validateRequest({
+    query: z.object({
+      cityId: z.string().min(1).max(64).optional(),
+      zoneId: z.string().uuid().optional(),
+      categoryId: z.string().uuid().optional(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      sendSuccess(
+        res,
+        await effectiveHeatmapConfiguration({
+          cityId: req.query.cityId as string | undefined,
+          zoneId: (req.query.zoneId as string | undefined) ?? null,
+          categoryId: (req.query.categoryId as string | undefined) ?? null,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+heatmapAdminRouter.get(
+  '/configuration/history',
+  validateRequest({ query: configScope }),
+  async (req, res, next) => {
+    try {
+      const q = req.query as unknown as z.infer<typeof configScope>;
+      sendSuccess(res, await listHeatmapConfigHistory(q));
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+heatmapAdminRouter.get(
   '/configuration',
-  requireRoles('admin'),
+  validateRequest({
+    query: configScope.partial({ scope: true }),
+  }),
+  async (req, res, next) => {
+    try {
+      const q = req.query as unknown as z.infer<typeof configScope>;
+      sendSuccess(
+        res,
+        await getHeatmapConfigView(req.user?.roles ?? [], {
+          scope: q.scope ?? (q.cityId ? 'CITY' : 'GLOBAL'),
+          cityId: q.cityId,
+          zoneId: q.zoneId,
+          categoryId: q.categoryId,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+heatmapAdminRouter.post(
+  '/configuration/preview',
   validateRequest({
     body: z.object({
-      cityId: z.string().min(1).max(64),
-      zoneId: z.string().uuid().nullable().optional(),
-      categoryId: z.string().uuid().nullable().optional(),
-      resolution: z.number().int().min(8).max(9).optional(),
-      demandWindowSeconds: z.number().int().positive().optional(),
-      pilotFreshnessSeconds: z.number().int().positive().optional(),
-      greenThreshold: z.number().nonnegative().optional(),
-      yellowThreshold: z.number().nonnegative().optional(),
-      orangeThreshold: z.number().nonnegative().optional(),
-      redThreshold: z.number().nonnegative().optional(),
-      zeroSupplyIntensity: z.enum(['GREY', 'GREEN', 'YELLOW', 'ORANGE', 'RED']).optional(),
-      emaAlpha: z.number().min(0.05).max(1).optional(),
-      hysteresisMargin: z.number().nonnegative().optional(),
-      broadcastIntervalMs: z.number().int().positive().optional(),
-      snapshotIntervalSeconds: z.number().int().positive().optional(),
-      enabled: z.boolean().optional(),
+      cityId: z.string().min(1).max(64).nullable().optional(),
+      resolution: z.number().int(),
+      demandWindowSeconds: z.number().int(),
+      pilotFreshnessSeconds: z.number().int(),
+      greenThreshold: z.number(),
+      yellowThreshold: z.number(),
+      orangeThreshold: z.number(),
+      redThreshold: z.number(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      sendSuccess(res, await previewHeatmapConfiguration(req.body));
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+heatmapAdminRouter.post(
+  '/configuration/reset',
+  requireRoles(...HEATMAP_CONFIG_WRITE_ROLES),
+  validateRequest({
+    body: configScope.extend({
+      expectedVersion: z.number().int().nonnegative().nullable().optional(),
     }),
   }),
   async (req, res, next) => {
@@ -316,7 +422,58 @@ heatmapAdminRouter.post(
       if (!req.user?.adminId) throw AppError.forbidden();
       sendSuccess(
         res,
-        await heatmapService.upsertConfiguration(req.user.adminId, req.body),
+        await resetHeatmapConfiguration(req.user.adminId, req.user.roles, req.body),
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+heatmapAdminRouter.post(
+  '/configuration/rollback',
+  requireRoles(...HEATMAP_CONFIG_WRITE_ROLES),
+  validateRequest({
+    body: configScope.extend({
+      auditId: z.string().uuid(),
+      expectedVersion: z.number().int().nonnegative().nullable().optional(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      if (!req.user?.adminId) throw AppError.forbidden();
+      sendSuccess(
+        res,
+        await rollbackHeatmapConfiguration(req.user.adminId, req.user.roles, req.body),
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+heatmapAdminRouter.post(
+  '/configuration',
+  requireRoles(...HEATMAP_CONFIG_WRITE_ROLES),
+  validateRequest({
+    body: configScope.merge(configPatch).extend({
+      expectedVersion: z.number().int().nonnegative().nullable().optional(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      if (!req.user?.adminId) throw AppError.forbidden();
+      const { scope, cityId, zoneId, categoryId, expectedVersion, ...fields } = req.body;
+      sendSuccess(
+        res,
+        await saveHeatmapConfiguration(req.user.adminId, req.user.roles, {
+          scope,
+          cityId,
+          zoneId,
+          categoryId,
+          expectedVersion,
+          patch: configPatchFromBody(fields),
+        }),
         201,
       );
     } catch (error) {
@@ -327,42 +484,30 @@ heatmapAdminRouter.post(
 
 heatmapAdminRouter.patch(
   '/configuration/:id',
-  requireRoles('admin'),
+  requireRoles(...HEATMAP_CONFIG_WRITE_ROLES),
   validateRequest({
     params: z.object({ id: z.string().uuid() }),
-    body: z
-      .object({
-        resolution: z.number().int().min(8).max(9).optional(),
-        demandWindowSeconds: z.number().int().positive().optional(),
-        pilotFreshnessSeconds: z.number().int().positive().optional(),
-        greenThreshold: z.number().nonnegative().optional(),
-        yellowThreshold: z.number().nonnegative().optional(),
-        orangeThreshold: z.number().nonnegative().optional(),
-        redThreshold: z.number().nonnegative().optional(),
-        zeroSupplyIntensity: z.enum(['GREY', 'GREEN', 'YELLOW', 'ORANGE', 'RED']).optional(),
-        emaAlpha: z.number().min(0.05).max(1).optional(),
-        hysteresisMargin: z.number().nonnegative().optional(),
-        broadcastIntervalMs: z.number().int().positive().optional(),
-        snapshotIntervalSeconds: z.number().int().positive().optional(),
-        enabled: z.boolean().optional(),
-        cityId: z.string().optional(),
-        zoneId: z.string().uuid().nullable().optional(),
-        categoryId: z.string().uuid().nullable().optional(),
-      })
-      .refine((b) => Object.keys(b).length > 0, { message: 'No fields to update' }),
+    body: configPatch.extend({
+      expectedVersion: z.number().int().nonnegative(),
+    }),
   }),
   async (req, res, next) => {
     try {
       if (!req.user?.adminId) throw AppError.forbidden();
-      const existing = await heatmapService.listConfigurations();
-      const row = existing.find((c) => c.id === req.params.id);
-      if (!row) throw AppError.notFound('Heatmap configuration not found');
+      const existing = await prisma.heatmapConfiguration.findUnique({
+        where: { id: String(req.params.id) },
+      });
+      if (!existing) throw AppError.notFound('Heatmap configuration not found');
+      const { expectedVersion, ...fields } = req.body;
       sendSuccess(
         res,
-        await heatmapService.upsertConfiguration(req.user.adminId, {
-          ...req.body,
-          id: req.params.id,
-          cityId: req.body.cityId ?? row.cityId,
+        await saveHeatmapConfiguration(req.user.adminId, req.user.roles, {
+          scope: existing.scope,
+          cityId: existing.cityId,
+          zoneId: existing.zoneId,
+          categoryId: existing.categoryId,
+          expectedVersion,
+          patch: configPatchFromBody(fields),
         }),
       );
     } catch (error) {
@@ -371,22 +516,73 @@ heatmapAdminRouter.patch(
   },
 );
 
-heatmapAdminRouter.get('/analytics', async (req, res, next) => {
-  try {
-    sendSuccess(
-      res,
-      await heatmapService.analytics({
-        cityId: req.query.cityId as string | undefined,
-        categoryId: req.query.categoryId as string | undefined,
-        from: req.query.from ? new Date(String(req.query.from)) : undefined,
-        to: req.query.to ? new Date(String(req.query.to)) : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
-      }),
-    );
-  } catch (error) {
-    next(error);
-  }
-});
+heatmapAdminRouter.get(
+  '/analytics',
+  validateRequest({
+    query: z.object({
+      cityId: z.string().min(1).max(64).optional(),
+      categoryId: z.string().uuid().optional(),
+      zoneId: z.string().uuid().optional(),
+      from: z.string().datetime({ offset: true }).or(z.string().min(1)).optional(),
+      to: z.string().datetime({ offset: true }).or(z.string().min(1)).optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      sendSuccess(
+        res,
+        await heatmapService.analytics({
+          cityId: req.query.cityId as string | undefined,
+          categoryId: req.query.categoryId as string | undefined,
+          zoneId: req.query.zoneId as string | undefined,
+          from: req.query.from ? new Date(String(req.query.from)) : undefined,
+          to: req.query.to ? new Date(String(req.query.to)) : undefined,
+          limit: req.query.limit ? Number(req.query.limit) : undefined,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+heatmapAdminRouter.get(
+  '/pressure-cells',
+  validateRequest({
+    query: z.object({
+      cityId: z.string().min(1).max(64).optional(),
+      categoryId: z.string().uuid(),
+      zoneId: z.string().uuid().optional(),
+      resolution: z.coerce.number().int().optional(),
+      limit: z.coerce.number().int().min(1).max(100).optional(),
+      sort: z.enum(['pressure', 'demand', 'supply', 'recent']).optional(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      if (req.query.resolution) {
+        const resolution = Number(req.query.resolution);
+        if (!(HEATMAP_SUPPORTED_RESOLUTIONS as readonly number[]).includes(resolution)) {
+          throw AppError.badRequest('Unsupported H3 resolution');
+        }
+      }
+      sendSuccess(
+        res,
+        await heatmapService.getTopPressureCells({
+          cityId: req.query.cityId as string | undefined,
+          categoryId: String(req.query.categoryId),
+          zoneId: req.query.zoneId ? String(req.query.zoneId) : undefined,
+          resolution: req.query.resolution ? Number(req.query.resolution) : undefined,
+          limit: req.query.limit ? Number(req.query.limit) : undefined,
+          sort: req.query.sort as 'pressure' | 'demand' | 'supply' | 'recent' | undefined,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 heatmapAdminRouter.get('/zones', async (req, res, next) => {
   try {
@@ -407,6 +603,9 @@ heatmapAdminRouter.get('/health', async (req, res, next) => {
 heatmapAdminRouter.post(
   '/recover',
   requireRoles('admin'),
+  validateRequest({
+    body: z.object({ cityId: z.string().min(1).max(64).optional() }).optional(),
+  }),
   async (req, res, next) => {
     try {
       sendSuccess(res, await heatmapService.recover(req.body?.cityId));

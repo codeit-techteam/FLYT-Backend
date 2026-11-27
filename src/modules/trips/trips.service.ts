@@ -372,6 +372,14 @@ export class TripsService {
     const ride = await prisma.ride.findUnique({ where: { id: rideId } });
     if (!ride) throw AppError.notFound('Ride not found');
     if (ride.pilotId !== pilotId) throw AppError.forbidden('Ride not assigned to this pilot');
+    if (ride.status === RideStatus.CANCELLED) {
+      throw new AppError(
+        'This ride has been cancelled by the customer.',
+        409,
+        'RIDE_ALREADY_CANCELLED',
+        { rideId, status: ride.status, statusVersion: ride.statusVersion },
+      );
+    }
     return ride;
   }
 }

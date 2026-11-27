@@ -1,8 +1,13 @@
 services:
   postgres:
-    image: postgis/postgis:16-3.4
+    build:
+      context: ./docker/postgres
+      dockerfile: Dockerfile
+    image: flyt-postgres:16-postgis
     container_name: flyt-postgres
     restart: unless-stopped
+    # PostGIS needs more than Docker's default 64MB /dev/shm.
+    shm_size: "256mb"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-flyt_db}
       POSTGRES_USER: ${POSTGRES_USER:-flyt}
@@ -15,9 +20,9 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flyt} -d ${POSTGRES_DB:-flyt_db}"]
       interval: 5s
-      timeout: 5s
-      retries: 10
-      start_period: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
 
   redis:
     image: redis:7-alpine

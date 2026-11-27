@@ -35,6 +35,7 @@ const {
   rideFindMany,
   sosFindMany,
   pilotFindMany,
+  serviceZoneFindMany,
 } = vi.hoisted(() => ({
   rideCount: vi.fn(),
   pilotAvailabilityCount: vi.fn(),
@@ -70,6 +71,7 @@ const {
   rideFindMany: vi.fn(),
   sosFindMany: vi.fn(),
   pilotFindMany: vi.fn(),
+  serviceZoneFindMany: vi.fn(),
 }));
 
 vi.mock('../../src/config/database', () => ({
@@ -140,6 +142,7 @@ vi.mock('../../src/config/database', () => ({
     },
     pilotVerification: { count: pilotVerificationCount, upsert: vi.fn() },
     auditLog: { create: vi.fn(), findMany: vi.fn(), count: vi.fn() },
+    serviceZone: { findMany: serviceZoneFindMany },
     $queryRaw: queryRaw,
     $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn({})),
   },
@@ -189,6 +192,7 @@ describe('AdminService operational aggregations', () => {
     rideFindMany.mockResolvedValue([]);
     sosFindMany.mockResolvedValue([]);
     pilotFindMany.mockResolvedValue([]);
+    serviceZoneFindMany.mockResolvedValue([]);
   });
 
   it('returns expanded dashboard KPIs with back-compat fields', async () => {
@@ -262,7 +266,42 @@ describe('AdminService operational aggregations', () => {
     expect(live.counts.activeRides).toBe(1);
     expect(live.counts.searching).toBe(1);
     expect(live.rides[0]?.pickupLat).toBe(17.4);
-    expect(live.gpsStaleAfterSeconds).toBe(90);
+    // Tied to LOCATION_STALE_SECONDS (default 60) — not a hardcoded 90s window.
+    expect(live.gpsStaleAfterSeconds).toBe(60);
+    expect(live.byZone).toEqual([]);
+  });
+
+  it('live operations returns null ride city for invalid pickup coords', async () => {
+    rideFindMany.mockResolvedValue([
+      {
+        id: 'ride-bad',
+        rideNumber: 'R9',
+        status: 'SEARCHING',
+        mode: 'STANDARD',
+        rideType: 'IMMEDIATE',
+        scheduledPickupAt: null,
+        pickupAddress: 'A',
+        dropAddress: 'B',
+        pickupLat: 'invalid',
+        pickupLng: 78.4,
+        zoneId: null,
+        dropLat: 17.5,
+        dropLng: 78.5,
+        estimatedFare: 100,
+        finalFare: null,
+        createdAt: new Date(),
+        customer: { id: 'c1', firstName: 'A', lastName: 'B', user: { phone: '1' } },
+        pilot: null,
+        vehicle: null,
+        zone: null,
+        serviceCategory: { id: 'sc', code: 'AUTO', name: 'Auto' },
+        payment: null,
+      },
+    ]);
+    const live = await adminService.liveOperations();
+    expect(live.rides[0]?.pickupLat).toBeNull();
+    expect(live.rides[0]?.cityId).toBeNull();
+    expect(live.rides[0]?.city).toBeNull();
   });
 
   it('returns finance overview ledger totals', async () => {

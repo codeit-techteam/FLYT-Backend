@@ -92,7 +92,7 @@ mapsRouter.get(
   async (req, res, next) => {
     try {
       const q = req.query as unknown as { lat: number; lng: number };
-      sendSuccess(res, mapsService.serviceability(q.lat, q.lng));
+      sendSuccess(res, await mapsService.serviceability(q.lat, q.lng));
     } catch (error) {
       next(error);
     }

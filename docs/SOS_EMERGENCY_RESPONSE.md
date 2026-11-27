@@ -58,6 +58,22 @@ Radii stages (configurable): 2 km → 5 km → 10 km. Offer batch size default 3
 
 Never paid on Accept. Requires verified arrival + assistance completion + Admin approval. Cooldown (default 60 min) starts after approval of compensated response.
 
+## Admin responder ops
+
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /admin/sos/responders` | Roster (legacy flat array, or `?paged=true` with filters) |
+| `GET /admin/sos/responders/metrics` | Opted-in / available / responding / busy / offline / stale / ineligible |
+| `GET /admin/sos/responders/:pilotId` | Detail + participation history |
+| `GET /admin/sos/responders/:pilotId/history` | Offer/assignment reliability metrics |
+| `PATCH /admin/sos/responders/:pilotId/participation` | Admin enable/disable (reason + audit) |
+| `GET /admin/sos/incidents/:id/eligible-responders` | Nearby assignable responders |
+| `POST /admin/sos/incidents/:id/assign-responder` | Atomic assign with eligibility guards |
+| `POST /admin/sos/incidents/:id/reassign-responder` | Reassign with concurrency guard |
+| `POST /admin/sos/incidents/:id/cancel-responder` | Cancel active assignment |
+
+Ops status is backend-authoritative: `AVAILABLE | RESPONDING | BUSY | OFFLINE | LOCATION_STALE | INELIGIBLE | OPTED_OUT | PAUSED`.
+
 ## Classification
 
 | Capability | Status |
@@ -68,6 +84,8 @@ Never paid on Accept. Requires verified arrival + assistance completion + Admin 
 | Contact SMS on SOS | Implemented (MSG91 when configured; otherwise development provider) |
 | Immediate Admin socket alert | Implemented |
 | Responder matching / dispatch | Implemented |
+| Admin responder roster + eligibility | Implemented |
+| Admin disable/enable with audit | Implemented |
 | Compensation + cooldown | Implemented |
 | Live location + Socket rooms | Implemented |
 | Background GPS on devices | Pending physical device verification |

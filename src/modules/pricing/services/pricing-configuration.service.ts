@@ -302,22 +302,63 @@ export class PricingConfigurationService {
     return policy;
   }
 
-  async emergencyDisable(adminId: string, reason?: string): Promise<void> {
+  async emergencyDisable(
+    adminId: string,
+    reason?: string,
+    scope?: { cityId?: string | null; zoneId?: string | null },
+  ): Promise<{ scope: 'global' | 'city' | 'zone'; cityId?: string; zoneId?: string }> {
+    const where = scope?.zoneId
+      ? { zoneId: scope.zoneId }
+      : scope?.cityId
+        ? { cityId: scope.cityId }
+        : {};
     await prisma.surgePricingPolicy.updateMany({
+      where,
       data: { emergencyDisabled: true },
     });
-    await surgeCacheService.setEmergencyDisabled(true);
-    await this.audit(adminId, null, 'EMERGENCY_DISABLED', null, { reason: reason ?? 'emergency' });
+    await surgeCacheService.setEmergencyDisabled(true, scope);
+    const resolved = {
+      scope: (scope?.zoneId ? 'zone' : scope?.cityId ? 'city' : 'global') as
+        | 'global'
+        | 'city'
+        | 'zone',
+      cityId: scope?.cityId ?? undefined,
+      zoneId: scope?.zoneId ?? undefined,
+    };
+    await this.audit(adminId, null, 'EMERGENCY_DISABLED', null, {
+      reason: reason ?? 'emergency',
+      ...resolved,
+    });
+    return resolved;
   }
 
-  async emergencyEnable(adminId: string): Promise<void> {
+  async emergencyEnable(
+    adminId: string,
+    scope?: { cityId?: string | null; zoneId?: string | null },
+  ): Promise<{ scope: 'global' | 'city' | 'zone'; cityId?: string; zoneId?: string }> {
+    const where = scope?.zoneId
+      ? { zoneId: scope.zoneId }
+      : scope?.cityId
+        ? { cityId: scope.cityId }
+        : {};
     await prisma.surgePricingPolicy.updateMany({
+      where,
       data: { emergencyDisabled: false },
     });
-    await surgeCacheService.setEmergencyDisabled(false);
-    await this.audit(adminId, null, 'ENABLED', { emergencyDisabled: true }, {
+    await surgeCacheService.setEmergencyDisabled(false, scope);
+    const resolved = {
+      scope: (scope?.zoneId ? 'zone' : scope?.cityId ? 'city' : 'global') as
+        | 'global'
+        | 'city'
+        | 'zone',
+      cityId: scope?.cityId ?? undefined,
+      zoneId: scope?.zoneId ?? undefined,
+    };
+    await this.audit(adminId, null, 'ENABLED', { emergencyDisabled: true, ...resolved }, {
       emergencyDisabled: false,
+      ...resolved,
     });
+    return resolved;
   }
 
   async listAudits(policyId?: string, limit = 50) {

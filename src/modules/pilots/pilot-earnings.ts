@@ -1,7 +1,7 @@
 /**
  * Pilot earnings for today / week / month.
  * Amounts come from stored commissions and paid tips. The trend is those payouts
- * grouped in IST. Online time is not stored as a duty log, so it stays null.
+ * grouped in IST. Online minutes use the current duty session when the pilot is live.
  */
 
 const IST_MS = 5.5 * 60 * 60 * 1000;
@@ -118,7 +118,34 @@ function bucketIndex(period: EarningsLabel, when: Date, buckets: { key: string }
   return Math.min(3, Math.floor(days / 7));
 }
 
-export function buildPilotEarnings(period: string, rides: EarningsRideInput[], now = new Date()) {
+export type OnlineDutyHint = {
+  status?: string | null;
+  lastOnlineAt?: Date | string | null;
+};
+
+/** Minutes online in this period from the active duty session (lastOnlineAt → now). */
+export function estimateOnlineMinutes(
+  period: string,
+  duty: OnlineDutyHint | null | undefined,
+  now = new Date(),
+): number | null {
+  const status = (duty?.status ?? '').toUpperCase();
+  if (status !== 'ONLINE' && status !== 'BUSY') return null;
+  if (!duty?.lastOnlineAt) return null;
+  const started = new Date(duty.lastOnlineAt);
+  if (!Number.isFinite(started.getTime())) return null;
+  const since = earningsPeriodStart(period, now);
+  const from = Math.max(started.getTime(), since.getTime());
+  const minutes = Math.max(0, Math.floor((now.getTime() - from) / 60_000));
+  return minutes;
+}
+
+export function buildPilotEarnings(
+  period: string,
+  rides: EarningsRideInput[],
+  now = new Date(),
+  duty?: OnlineDutyHint | null,
+) {
   const label = labelOf(period);
   const since = earningsPeriodStart(label, now);
   const trend = makeBuckets(label, now);
@@ -157,7 +184,7 @@ export function buildPilotEarnings(period: string, rides: EarningsRideInput[], n
     adjustments: 0,
     netPayout: roundMoney(netPayout),
     tripsCompleted,
-    onlineMinutes: null as number | null,
+    onlineMinutes: estimateOnlineMinutes(period, duty, now),
     currency: 'INR' as const,
     trend: trend.map((point) => ({ label: point.label, amount: roundMoney(point.amount) })),
   };

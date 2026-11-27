@@ -88,6 +88,19 @@ export async function updateScheduleSettings(
   const current = await getScheduleSettings(true);
   const next = scheduleSettingsSchema.parse({ ...current, ...patch });
 
+  if (next.maxHoursAhead * 60 <= next.minLeadMinutes) {
+    throw AppError.validation('Maximum scheduling horizon must exceed minimum lead time', {
+      maxHoursAhead: next.maxHoursAhead,
+      minLeadMinutes: next.minLeadMinutes,
+    });
+  }
+  if (next.dispatchLeadMinutes > next.maxHoursAhead * 60) {
+    throw AppError.validation('Dispatch lead time cannot exceed the scheduling horizon', {
+      dispatchLeadMinutes: next.dispatchLeadMinutes,
+      maxHoursAhead: next.maxHoursAhead,
+    });
+  }
+
   await prisma.systemConfiguration.upsert({
     where: { key: SCHEDULE_SETTINGS_KEY },
     create: {

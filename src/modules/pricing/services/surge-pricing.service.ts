@@ -25,7 +25,12 @@ export class SurgePricingService {
     const now = input.now ?? new Date();
     const cityId = input.cityId ?? env().HEATMAP_DEFAULT_CITY_ID ?? SURGE_DEFAULT_CITY_ID;
 
-    if (await surgeCacheService.isEmergencyDisabled()) {
+    if (
+      await surgeCacheService.isEmergencyDisabled({
+        cityId,
+        zoneId: input.zoneId,
+      })
+    ) {
       const h3CellId = h3Service.latLngToCell(
         input.pickup.lat,
         input.pickup.lng,
@@ -34,7 +39,7 @@ export class SurgePricingService {
       return {
         surgeEligible: false,
         eligibilityStatus: 'DISABLED',
-        eligibilityReason: 'Global surge emergency disable active',
+        eligibilityReason: 'Surge emergency disable active for this scope',
         demandLevel: 0,
         supplyLevel: 0,
         demandPressure: 0,
@@ -141,6 +146,76 @@ export class SurgePricingService {
       orderBy: { calculatedAt: 'desc' },
       take: Math.min(200, Math.max(1, limit)),
     });
+  }
+
+  /** Latest surge cell snapshots for admin live map (includes 1.0x cells with recent activity). */
+  async listCells(cityId?: string, limit = 200) {
+    const since = new Date(Date.now() - 15 * 60 * 1000);
+    const rows = await prisma.surgePricingSnapshot.findMany({
+      where: {
+        ...(cityId ? { cityId } : {}),
+        calculatedAt: { gte: since },
+      },
+      orderBy: { calculatedAt: 'desc' },
+      take: Math.min(500, Math.max(1, limit)),
+    });
+    // Deduplicate to latest per cell+category.
+    const seen = new Set<string>();
+    const latest = [];
+    for (const row of rows) {
+      const key = `${row.h3CellId}:${row.categoryId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      latest.push({
+        h3CellId: row.h3CellId,
+        cityId: row.cityId,
+        zoneId: row.zoneId,
+        categoryId: row.categoryId,
+        activeDemand: row.activeDemand,
+        availableSupply: row.availableSupply,
+        demandPressure: Number(row.demandPressure),
+        appliedMultiplier: Number(row.appliedMultiplier),
+        proposedMultiplier: Number(row.proposedMultiplier),
+        eligibilityStatus: row.eligibilityStatus,
+        eligibilityReason: row.eligibilityReason,
+        policyId: row.policyId,
+        policyVersion: row.policyVersion,
+        degraded: row.degraded,
+        dataFreshnessSeconds: row.dataFreshnessSeconds,
+        calculatedAt: row.calculatedAt.toISOString(),
+      });
+    }
+    return latest;
+  }
+
+  async getCellDetail(cellId: string, cityId?: string) {
+    const row = await prisma.surgePricingSnapshot.findFirst({
+      where: {
+        h3CellId: cellId,
+        ...(cityId ? { cityId } : {}),
+      },
+      orderBy: { calculatedAt: 'desc' },
+    });
+    if (!row) return null;
+    return {
+      h3CellId: row.h3CellId,
+      cityId: row.cityId,
+      zoneId: row.zoneId,
+      categoryId: row.categoryId,
+      activeDemand: row.activeDemand,
+      availableSupply: row.availableSupply,
+      demandPressure: Number(row.demandPressure),
+      smoothedPressure: Number(row.smoothedPressure),
+      appliedMultiplier: Number(row.appliedMultiplier),
+      proposedMultiplier: Number(row.proposedMultiplier),
+      eligibilityStatus: row.eligibilityStatus,
+      eligibilityReason: row.eligibilityReason,
+      policyId: row.policyId,
+      policyVersion: row.policyVersion,
+      degraded: row.degraded,
+      dataFreshnessSeconds: row.dataFreshnessSeconds,
+      calculatedAt: row.calculatedAt.toISOString(),
+    };
   }
 
   async persistSnapshot(result: SurgeEligibilityResult): Promise<void> {

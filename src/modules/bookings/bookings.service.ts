@@ -42,7 +42,10 @@ import {
   clearRideReminders,
   scheduleRideReminders,
 } from '../scheduling/scheduled-reminders.service';
-import { enqueuePush } from '../../infrastructure/queues/notification.queue';
+import {
+  enqueueCustomerPush,
+  enqueuePush,
+} from '../../infrastructure/queues/notification.queue';
 import {
   cancelScheduledDispatch,
   enqueueScheduledDispatch,
@@ -262,11 +265,41 @@ export class BookingsService {
         }
 
         const initialStatus = isScheduled ? RideStatus.SCHEDULED : RideStatus.REQUESTED;
+        const { findCityForLatLngAsync } = await import('../geo/cities');
+        const { findZoneContainingPoint } = await import('../service-areas/geometry');
+        const pickupLat = Number(quote.pickupLat);
+        const pickupLng = Number(quote.pickupLng);
+        const pickupCity = await findCityForLatLngAsync(pickupLat, pickupLng);
+        let zoneId: string | undefined;
+        if (pickupCity) {
+          const byPolygon = await findZoneContainingPoint({
+            lat: pickupLat,
+            lng: pickupLng,
+            cityId: pickupCity.id,
+          });
+          if (byPolygon) {
+            zoneId = byPolygon.id;
+          } else {
+            const zone = await tx.serviceZone.findFirst({
+              where: {
+                isActive: true,
+                OR: [
+                  { cityId: pickupCity.id },
+                  { city: { equals: pickupCity.name, mode: 'insensitive' } },
+                ],
+              },
+              orderBy: [{ priority: 'desc' }, { createdAt: 'asc' }],
+            });
+            zoneId = zone?.id;
+          }
+        }
+
         const created = await tx.ride.create({
           data: {
             rideNumber: generateRideNumber(),
             customerId,
             serviceCategoryId: quote.serviceCategoryId,
+            ...(zoneId ? { zoneId } : {}),
             fareQuoteId: quote.id,
             status: initialStatus,
             rideType: isScheduled ? RideType.SCHEDULED : RideType.IMMEDIATE,
@@ -357,8 +390,8 @@ export class BookingsService {
       }).catch((err) => {
         logger.error({ err, rideId: ride.id }, 'Failed to enqueue schedule reminders');
       });
-      await enqueuePush({
-        userId: customerId,
+      await enqueueCustomerPush({
+        customerId,
         title: 'SCHEDULED RIDE',
         body: `Your ride is booked for ${scheduledPickupAt.toLocaleString('en-IN', {
           timeZone: 'Asia/Kolkata',
@@ -769,6 +802,19 @@ export class BookingsService {
         ? scheduleSettings.lateCancelFee
         : 0;
 
+    // Capture offer recipients before invalidating — they need realtime cancel too.
+    const pendingOffers = await prisma.rideOffer.findMany({
+      where: { rideId, status: 'PENDING' },
+      select: { id: true, pilotId: true },
+    });
+    const notifyPilotIds = [
+      ...new Set(
+        [ride.pilotId, ...pendingOffers.map((o) => o.pilotId)].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
+    ];
+
     if (ride.rideType === RideType.SCHEDULED) {
       await cancelScheduledDispatch(rideId);
       await clearRideReminders(rideId);
@@ -829,7 +875,13 @@ export class BookingsService {
     const cancelled = await prisma.ride.findUniqueOrThrow({ where: { id: rideId } });
     rideStateService.emitLifecycle(cancelled, statusAtCancel, {
       to: RideStatus.CANCELLED,
-      payload: { ...reason, cancelledBy },
+      payload: {
+        ...reason,
+        cancelledBy,
+        reasonCode: reason?.reasonCode,
+        reasonText: reason?.reasonText,
+      },
+      notifyPilotIds,
     });
 
     // Clear OTP cache
@@ -868,8 +920,8 @@ export class BookingsService {
     );
 
     if (ride.rideType === RideType.SCHEDULED) {
-      void enqueuePush({
-        userId: ride.customerId,
+      void enqueueCustomerPush({
+        customerId: ride.customerId,
         title: 'SCHEDULED RIDE',
         body: 'Your scheduled ride was cancelled.',
         data: { type: 'scheduled_cancelled', rideId },
@@ -1046,8 +1098,8 @@ export class BookingsService {
       scheduledPickupAt: quote.scheduledPickupAt!,
     });
 
-    void enqueuePush({
-      userId: customerId,
+    void enqueueCustomerPush({
+      customerId,
       title: 'SCHEDULED RIDE',
       body: `Your ride was rescheduled to ${quote.scheduledPickupAt!.toLocaleString('en-IN', {
         timeZone: 'Asia/Kolkata',

@@ -73,7 +73,11 @@ export async function findRankedSosResponders(input: {
     FROM pilot_locations pl
     INNER JOIN pilots p ON p.id = pl.pilot_id
     INNER JOIN pilot_availability pa ON pa.pilot_id = pl.pilot_id
-    INNER JOIN sos_responder_profiles srp ON srp.pilot_id = pl.pilot_id AND srp.opted_in = true
+    INNER JOIN sos_responder_profiles srp
+      ON srp.pilot_id = pl.pilot_id
+      AND srp.opted_in = true
+      AND srp.admin_disabled = false
+      AND srp.paused_by_pilot = false
     WHERE p.status = 'ACTIVE'::"PilotStatus"
       AND pa.status IN ('ONLINE'::"AvailabilityStatus", 'BUSY'::"AvailabilityStatus")
       AND pl.recorded_at >= ${staleBefore}

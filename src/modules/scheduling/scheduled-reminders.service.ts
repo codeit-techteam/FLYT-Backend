@@ -1,7 +1,7 @@
 import { RideStatus, RideType } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { logger } from '../../config/logger';
-import { enqueuePush } from '../../infrastructure/queues/notification.queue';
+import { enqueueCustomerPush } from '../../infrastructure/queues/notification.queue';
 import {
   cancelScheduledReminders,
   enqueueScheduledReminder,
@@ -111,8 +111,8 @@ export async function sendScheduledReminder(input: {
   });
   const place = ride.pickupAddress ? ` Pickup: ${ride.pickupAddress}.` : '';
 
-  await enqueuePush({
-    userId: ride.customerId,
+  await enqueueCustomerPush({
+    customerId: ride.customerId,
     title: 'SCHEDULED RIDE',
     body: `Reminder: your ride is in ${input.minutesBefore} minutes (${when}).${place}`,
     data: {

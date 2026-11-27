@@ -101,7 +101,12 @@ function toOfferContract(
   };
 }
 
-async function loadRideContract(rideId: string, pilotId: string) {
+async function loadRideContract(
+  rideId: string,
+  pilotId: string,
+  /** Prefer the RideOffer UUID that produced this assignment — never remap to Ride.id. */
+  preferredOfferId?: string,
+) {
   const ride = await prisma.ride.findUnique({
     where: { id: rideId },
     include: {
@@ -113,6 +118,20 @@ async function loadRideContract(rideId: string, pilotId: string) {
   });
   if (!ride || ride.pilotId !== pilotId) {
     throw AppError.forbidden('Ride not assigned to this pilot');
+  }
+
+  // Preserve canonical offer identity so Pilot reconcile can match accept → current ride.
+  let offerId = preferredOfferId;
+  if (!offerId) {
+    const acceptedOffer = await prisma.rideOffer.findFirst({
+      where: { rideId, pilotId, status: 'ACCEPTED' },
+      orderBy: { respondedAt: 'desc' },
+      select: { id: true },
+    });
+    offerId = acceptedOffer?.id;
+  }
+  if (!offerId) {
+    offerId = rideId;
   }
 
   const pickup = {
@@ -131,7 +150,7 @@ async function loadRideContract(rideId: string, pilotId: string) {
   const pilotPayable = ride.commission ? Number(ride.commission.pilotPayable) : undefined;
 
   return {
-    offerId: ride.id,
+    offerId,
     rideId: ride.id,
     status: mapRideStatus(ride.status),
     estimatedFare,
@@ -279,8 +298,11 @@ pilotCompatRouter.post(
   async (req, res, next) => {
     try {
       if (!req.user?.pilotId) throw AppError.forbidden();
-      const { rideId } = await dispatchService.acceptOffer(req.body.offerId, req.user.pilotId);
-      sendSuccess(res, { ride: await loadRideContract(rideId, req.user.pilotId) });
+      const offerId = req.body.offerId as string;
+      const { rideId } = await dispatchService.acceptOffer(offerId, req.user.pilotId);
+      sendSuccess(res, {
+        ride: await loadRideContract(rideId, req.user.pilotId, offerId),
+      });
     } catch (error) {
       next(error);
     }
@@ -427,20 +449,32 @@ pilotCompatRouter.get('/earnings', async (req, res, next) => {
     if (!req.user?.pilotId) throw AppError.forbidden();
     const period = String(req.query.period ?? 'today');
     const since = earningsPeriodStart(period);
-    const rides = await prisma.ride.findMany({
-      where: {
-        pilotId: req.user.pilotId,
-        status: { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] },
-        completedAt: { not: null, gte: since },
-      },
-      orderBy: { completedAt: 'desc' },
-      take: 400,
-      include: {
-        commission: true,
-        tips: { select: { amount: true, status: true } },
-      },
-    });
-    sendSuccess(res, buildPilotEarnings(period, rides));
+    const [rides, availability] = await Promise.all([
+      prisma.ride.findMany({
+        where: {
+          pilotId: req.user.pilotId,
+          status: { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] },
+          completedAt: { not: null, gte: since },
+        },
+        orderBy: { completedAt: 'desc' },
+        take: 400,
+        include: {
+          commission: true,
+          tips: { select: { amount: true, status: true } },
+        },
+      }),
+      prisma.pilotAvailability.findUnique({
+        where: { pilotId: req.user.pilotId },
+        select: { status: true, lastOnlineAt: true },
+      }),
+    ]);
+    sendSuccess(
+      res,
+      buildPilotEarnings(period, rides, new Date(), {
+        status: availability?.status,
+        lastOnlineAt: availability?.lastOnlineAt,
+      }),
+    );
   } catch (error) {
     next(error);
   }

@@ -16,4 +16,8 @@ describe('Phase 6 search timeout transitions', () => {
     expect(canTransition(RideStatus.NO_PILOT_FOUND, RideStatus.CANCELLED)).toBe(true);
     expect(canTransition(RideStatus.NO_PILOT_FOUND, RideStatus.SEARCHING)).toBe(true);
   });
+
+  it('allows SCHEDULED → SEARCHING for deferred dispatch start', () => {
+    expect(canTransition(RideStatus.SCHEDULED, RideStatus.SEARCHING)).toBe(true);
+  });
 });

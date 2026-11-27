@@ -1,9 +1,20 @@
 import type { NextFunction, Request, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import { ZodError } from 'zod';
 import { AppError } from '../errors/AppError';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import type { ApiFailure } from '../types/api';
+
+const PRISMA_UNAVAILABLE_CODES = new Set(['P1001', 'P1008', 'P1017', 'P2024']);
+
+function isDatabaseUnavailable(err: unknown): boolean {
+  if (err instanceof Prisma.PrismaClientInitializationError) return true;
+  return (
+    err instanceof Prisma.PrismaClientKnownRequestError &&
+    PRISMA_UNAVAILABLE_CODES.has(err.code)
+  );
+}
 
 export function notFoundHandler(req: Request, _res: Response, next: NextFunction): void {
   next(AppError.notFound(`Route ${req.method} ${req.path} not found`));
@@ -21,6 +32,9 @@ export function errorHandler(
     appError = err;
   } else if (err instanceof ZodError) {
     appError = AppError.validation('Validation failed', err.flatten());
+  } else if (isDatabaseUnavailable(err)) {
+    logger.error({ err, requestId: req.requestId }, 'Database unavailable');
+    appError = new AppError('Database temporarily unavailable', 503, 'INTERNAL_ERROR');
   } else {
     logger.error({ err, requestId: req.requestId }, 'Unhandled error');
     appError = new AppError('Internal server error', 500, 'INTERNAL_ERROR');

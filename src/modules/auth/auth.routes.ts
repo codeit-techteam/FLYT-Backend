@@ -3,6 +3,11 @@ import rateLimit from 'express-rate-limit';
 import { validateRequest } from '../../common/middleware/validateRequest';
 import { env } from '../../config/env';
 import { authController } from './auth.controller';
+import { adminTeamController } from '../admin-team/admin-team.controller';
+import {
+  acceptInvitationSchema,
+  invitationTokenParamsSchema,
+} from '../admin-team/admin-team.schemas';
 import {
   adminLoginSchema,
   logoutSchema,
@@ -45,4 +50,16 @@ authRouter.post(
   '/admin/login',
   validateRequest({ body: adminLoginSchema }),
   authController.adminLogin,
+);
+
+authRouter.get(
+  '/admin/invitation/:token',
+  validateRequest({ params: invitationTokenParamsSchema }),
+  adminTeamController.getInvitation,
+);
+
+authRouter.post(
+  '/admin/accept-invitation',
+  validateRequest({ body: acceptInvitationSchema }),
+  adminTeamController.acceptInvitation,
 );

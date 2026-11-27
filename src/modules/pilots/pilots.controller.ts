@@ -31,6 +31,15 @@ export class PilotsController {
     }
   };
 
+  rateCard = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.user?.pilotId) throw AppError.forbidden();
+      sendSuccess(res, await pilotsService.getRateCard(req.user.pilotId));
+    } catch (error) {
+      next(error);
+    }
+  };
+
   updateMe = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       if (!req.user?.pilotId) throw AppError.forbidden();

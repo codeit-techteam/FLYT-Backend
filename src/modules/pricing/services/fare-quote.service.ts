@@ -74,20 +74,31 @@ export class FareQuoteService {
       distanceCharge: { toString(): string } | number;
       timeCharge: { toString(): string } | number;
       waitingCharge: { toString(): string } | number;
+      bookingFee?: { toString(): string } | number | null;
+      nightSurcharge?: { toString(): string } | number | null;
+      airportSurcharge?: { toString(): string } | number | null;
       extras: { toString(): string } | number;
       surgeMultiplier: { toString(): string } | number;
       surgeAdjustment: { toString(): string } | number;
       discountAmount: { toString(): string } | number;
       discountReason: string | null;
+      taxAmount?: { toString(): string } | number | null;
       subtotal: { toString(): string } | number;
       total: { toString(): string } | number;
       minimumFareApplied: boolean;
     } | null;
   }) {
-    const n = (v: { toString(): string } | number) => Number(v);
+    const n = (v: { toString(): string } | number | null | undefined) => Number(v ?? 0);
     const b = quote.breakdown;
     const normalFare = b
-      ? n(b.baseFare) + n(b.distanceCharge) + n(b.timeCharge) + n(b.waitingCharge) + n(b.extras)
+      ? n(b.baseFare) +
+        n(b.distanceCharge) +
+        n(b.timeCharge) +
+        n(b.waitingCharge) +
+        n(b.bookingFee) +
+        n(b.nightSurcharge) +
+        n(b.airportSurcharge) +
+        n(b.extras)
       : n(quote.estimatedFare);
 
     return {
@@ -108,12 +119,16 @@ export class FareQuoteService {
             distanceCharge: n(b.distanceCharge),
             timeCharge: n(b.timeCharge),
             waitingCharge: n(b.waitingCharge),
+            bookingFee: n(b.bookingFee),
+            nightSurcharge: n(b.nightSurcharge),
+            airportSurcharge: n(b.airportSurcharge),
             extras: n(b.extras),
             normalFare: Math.round(normalFare * 100) / 100,
             surgeMultiplier: n(b.surgeMultiplier),
             surgeAmount: n(b.surgeAdjustment),
             discountAmount: n(b.discountAmount),
             discountReason: b.discountReason,
+            taxAmount: n(b.taxAmount),
             subtotal: n(b.subtotal),
             total: n(b.total),
             minimumFareApplied: b.minimumFareApplied,
@@ -123,6 +138,10 @@ export class FareQuoteService {
             normalFare: n(quote.estimatedFare),
             surgeMultiplier: 1,
             surgeAmount: 0,
+            bookingFee: 0,
+            nightSurcharge: 0,
+            airportSurcharge: 0,
+            taxAmount: 0,
           },
     };
   }

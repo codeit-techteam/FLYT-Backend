@@ -1,5 +1,7 @@
 import { Queue } from 'bullmq';
 import { createHash } from 'crypto';
+import { prisma } from '../../config/database';
+import { logger } from '../../config/logger';
 import { getBullConnection } from './connection';
 
 export const NOTIFICATION_QUEUE = 'notification-jobs';
@@ -72,4 +74,35 @@ export async function enqueuePush(input: {
     },
     { jobId },
   );
+}
+
+/**
+ * DeviceToken rows are keyed by User.id — never Customer.id.
+ * Resolve Customer → User before enqueueing so scheduled/customer pushes actually deliver.
+ */
+export async function enqueueCustomerPush(input: {
+  customerId: string;
+  title: string;
+  body: string;
+  data?: Record<string, string>;
+  idempotencyKey?: string;
+}): Promise<void> {
+  const customer = await prisma.customer.findUnique({
+    where: { id: input.customerId },
+    select: { userId: true },
+  });
+  if (!customer?.userId) {
+    logger.warn(
+      { event: 'PUSH_CUSTOMER_USER_MISSING', customerId: input.customerId },
+      'Skipping customer push — no linked user',
+    );
+    return;
+  }
+  await enqueuePush({
+    userId: customer.userId,
+    title: input.title,
+    body: input.body,
+    data: input.data,
+    idempotencyKey: input.idempotencyKey,
+  });
 }

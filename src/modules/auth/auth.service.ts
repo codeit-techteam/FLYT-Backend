@@ -2,7 +2,14 @@ import { UserType, type User } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { env } from '../../config/env';
 import { AppError } from '../../common/errors/AppError';
-import { generateOtp, hashOtp, hashPassword, verifyPassword } from '../../common/utils/crypto';
+import {
+  generateCustomerNumber,
+  generateOtp,
+  generatePilotNumber,
+  hashOtp,
+  hashPassword,
+  verifyPassword,
+} from '../../common/utils/crypto';
 import { getSmsProvider } from '../../infrastructure/sms';
 import { getRedis } from '../../config/redis';
 import {
@@ -181,7 +188,20 @@ export class AuthService {
     password: string;
     userAgent?: string;
     ipAddress?: string;
-  }): Promise<{ accessToken: string; refreshToken: string; user: { id: string; email: string } }> {
+  }): Promise<{
+    accessToken: string;
+    refreshToken: string;
+    user: {
+      id: string;
+      email: string;
+      name: string;
+      adminId: string;
+      role: string;
+      roles: string[];
+      permissions: string[];
+      allowedCityIds: string[] | null;
+    };
+  }> {
     const user = await prisma.user.findUnique({
       where: { email: input.email.toLowerCase() },
       include: {
@@ -199,14 +219,35 @@ export class AuthService {
       throw AppError.unauthorized('Invalid credentials');
     }
 
-    if (user.status !== 'ACTIVE') {
+    if (user.status !== 'ACTIVE' || user.deletedAt) {
       throw AppError.forbidden('Account is not active');
     }
+
+    const roles = user.roles.map((r) => r.role.name);
+    const { resolvePermissionsForRoles, parseAllowedCityIds } = await import(
+      '../rbac/rbac.service'
+    );
+    const { canonicalRoleName, hasSuperAdminRole } = await import('../rbac/permissions');
+    const permissions = await resolvePermissionsForRoles(roles);
+    const allowedCityIds = parseAllowedCityIds(user.admin.allowedCityIds);
+    const primary =
+      roles.find((r) =>
+        [
+          'super_admin',
+          'ops_manager',
+          'support',
+          'finance',
+          'safety_operator',
+          'city_manager',
+          'viewer',
+        ].includes(r),
+      ) ??
+      (hasSuperAdminRole(roles) ? 'super_admin' : canonicalRoleName(roles[0] ?? 'viewer'));
 
     const accessToken = signAccessToken({
       sub: user.id,
       userType: user.userType,
-      roles: user.roles.map((r) => r.role.name),
+      roles,
     });
 
     const { token: refreshToken } = await issueRefreshToken(user.id, {
@@ -219,10 +260,35 @@ export class AuthService {
       data: { lastLoginAt: new Date() },
     });
 
+    const name = [user.admin.firstName, user.admin.lastName].filter(Boolean).join(' ').trim()
+      || user.email
+      || 'Admin';
+
+    const { writeAudit } = await import('../audit/audit.service');
+    await writeAudit({
+      actorId: user.id,
+      action: 'ADMIN_LOGIN',
+      entityType: 'admin',
+      entityId: user.admin.id,
+      metadata: { email: user.email },
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      outcome: 'success',
+    });
+
     return {
       accessToken,
       refreshToken,
-      user: { id: user.id, email: user.email! },
+      user: {
+        id: user.id,
+        email: user.email!,
+        name,
+        adminId: user.admin.id,
+        role: primary,
+        roles,
+        permissions,
+        allowedCityIds,
+      },
     };
   }
 
@@ -265,6 +331,7 @@ export class AuthService {
         await tx.customer.create({
           data: {
             userId: created.id,
+            customerNumber: generateCustomerNumber(),
             modeSetting: { create: {} },
           },
         });
@@ -272,6 +339,7 @@ export class AuthService {
         await tx.pilot.create({
           data: {
             userId: created.id,
+            pilotNumber: generatePilotNumber(),
             availability: { create: {} },
             verification: { create: {} },
           },

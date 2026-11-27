@@ -1,7 +1,33 @@
 import { DocumentStatus, Gender, PilotStatus, Prisma, UserStatus } from '@prisma/client';
 import { prisma } from '../../config/database';
+import { env } from '../../config/env';
 import { AppError } from '../../common/errors/AppError';
 import { evaluateShePilotEligibility } from '../matching/sheEligibility';
+import { FLYT_CITIES, FLYT_CITY_IDS, requireFlytCity } from '../geo/cities';
+import {
+  cityPickupBounds,
+  mergeRideWhere,
+  parseAdminCityIdParam,
+  pilotWithinCityWhere,
+  resolveCityFromLatLngPair,
+  resolveRideCityFromLatLng,
+  resolveSosCityFromIncident,
+  ridePickupWithinCityWhere,
+  sosWithinCityWhere,
+  toFiniteCoord,
+} from './ride-city-filter';
+import { buildLiveOperationsByZone } from './live-operations-by-zone';
+import {
+  analyticsBundleService,
+  getCitySnapshotEnrichment,
+} from './analytics-bundle.service';
+import {
+  endOfIstDay,
+  resolveAnalyticsDateRange,
+  rideOutcomeRates,
+  startOfIstDay,
+  todayIstIsoDate,
+} from './analytics-metrics';
 
 const ACTIVE_RIDE_STATUSES = [
   'REQUESTED',
@@ -31,8 +57,10 @@ const OPEN_SOS_STATUSES = [
   'FALSE_ALARM_REVIEW',
 ] as const;
 
-/** GPS older than this is treated as stale for live ops. */
-const GPS_STALE_MS = 90_000;
+/** GPS older than LOCATION_STALE_SECONDS is treated as stale for live ops. */
+function gpsStaleMs(): number {
+  return env().LOCATION_STALE_SECONDS * 1000;
+}
 
 const rideListInclude = {
   customer: {
@@ -62,15 +90,68 @@ const rideListInclude = {
     },
   },
   serviceCategory: { select: { id: true, code: true, name: true } },
+  zone: { select: { id: true, code: true, name: true, city: true } },
   payment: true,
   commission: true,
 } satisfies Prisma.RideInclude;
 
 export class AdminService {
-  async dashboard(query: { from?: string; to?: string } = {}) {
+  async listCities() {
+    try {
+      const { serviceAreasService } = await import('../service-areas/service-areas.service');
+      const { items } = await serviceAreasService.listCities();
+      return {
+        items: items.map((c) => ({
+          id: c.id,
+          name: c.name,
+          state: c.state,
+          latitude: c.latitude,
+          longitude: c.longitude,
+          radiusKm: c.radiusKm,
+          status: c.status,
+          acceptingBookings: c.acceptingBookings,
+          timezone: c.timezone,
+          currency: c.currency,
+          zoneCount: c.zoneCount,
+          activeZoneCount: c.activeZoneCount,
+          bounds: {
+            northEast: {
+              latitude: c.latitude + c.radiusKm / 111,
+              longitude:
+                c.longitude + c.radiusKm / (111 * Math.cos((c.latitude * Math.PI) / 180)),
+            },
+            southWest: {
+              latitude: c.latitude - c.radiusKm / 111,
+              longitude:
+                c.longitude - c.radiusKm / (111 * Math.cos((c.latitude * Math.PI) / 180)),
+            },
+          },
+        })),
+      };
+    } catch {
+      return {
+        items: Object.values(FLYT_CITIES).map((c) => ({
+          id: c.id,
+          name: c.name,
+          state: c.state,
+          latitude: c.latitude,
+          longitude: c.longitude,
+          radiusKm: c.radiusKm,
+          bounds: c.bounds,
+        })),
+      };
+    }
+  }
+
+  async dashboard(query: { from?: string; to?: string; cityId?: string } = {}) {
     const { from, to } = resolveRange(query.from, query.to);
-    const todayStart = startOfUtcDay();
-    const todayEnd = endOfUtcDay(todayStart);
+    const cityId = parseAdminCityIdParam(query.cityId);
+    const todayStart = startOfOpsDay();
+    const todayEnd = endOfOpsDay();
+    const rideCity = ridePickupWithinCityWhere(cityId);
+    const paymentCityFilter: Prisma.PaymentWhereInput = cityId ? { ride: rideCity } : {};
+    const commissionCityFilter: Prisma.CommissionWhereInput = cityId ? { ride: rideCity } : {};
+    const bounds = cityId ? cityPickupBounds(cityId) : null;
 
     const [
       totalCustomers,
@@ -102,58 +183,94 @@ export class AdminService {
       prisma.customer.count({ where: { user: { status: UserStatus.ACTIVE } } }),
       prisma.pilot.count(),
       prisma.pilot.count({ where: { status: PilotStatus.ACTIVE } }),
-      prisma.pilotAvailability.count({ where: { status: 'ONLINE' } }),
-      prisma.pilotAvailability.count({ where: { status: 'OFFLINE' } }),
-      prisma.pilotAvailability.count({ where: { status: 'BUSY' } }),
-      prisma.ride.count({ where: { status: { in: [...ACTIVE_RIDE_STATUSES] } } }),
+      // Pilot availability by city uses last GPS inside bounds when cityId is set; otherwise global.
+      cityId
+        ? prisma.pilot.count({
+            where: { availability: { status: 'ONLINE' }, ...pilotWithinCityWhere(cityId) },
+          })
+        : prisma.pilotAvailability.count({ where: { status: 'ONLINE' } }),
+      cityId
+        ? prisma.pilot.count({
+            where: { availability: { status: 'OFFLINE' }, ...pilotWithinCityWhere(cityId) },
+          })
+        : prisma.pilotAvailability.count({ where: { status: 'OFFLINE' } }),
+      cityId
+        ? prisma.pilot.count({
+            where: { availability: { status: 'BUSY' }, ...pilotWithinCityWhere(cityId) },
+          })
+        : prisma.pilotAvailability.count({ where: { status: 'BUSY' } }),
       prisma.ride.count({
-        where: { status: { in: ['REQUESTED', 'SEARCHING', 'OFFERED'] } },
+        where: mergeRideWhere({ status: { in: [...ACTIVE_RIDE_STATUSES] } }, cityId),
       }),
       prisma.ride.count({
-        where: {
-          rideType: 'SCHEDULED',
-          status: { in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED'] },
-        },
+        where: mergeRideWhere(
+          { status: { in: ['REQUESTED', 'SEARCHING', 'OFFERED'] } },
+          cityId,
+        ),
       }),
       prisma.ride.count({
-        where: {
-          status: { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] },
-          completedAt: { gte: todayStart, lte: todayEnd },
-        },
+        where: mergeRideWhere(
+          {
+            rideType: 'SCHEDULED',
+            status: { in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED'] },
+          },
+          cityId,
+        ),
       }),
       prisma.ride.count({
-        where: {
-          status: 'CANCELLED',
-          cancelledAt: { gte: todayStart, lte: todayEnd },
-        },
+        where: mergeRideWhere(
+          {
+            status: { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] },
+            completedAt: { gte: todayStart, lte: todayEnd },
+          },
+          cityId,
+        ),
       }),
       prisma.ride.count({
-        where: {
-          status: { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] },
-          completedAt: { gte: from, lte: to },
-        },
+        where: mergeRideWhere(
+          {
+            status: 'CANCELLED',
+            cancelledAt: { gte: todayStart, lte: todayEnd },
+          },
+          cityId,
+        ),
       }),
       prisma.ride.count({
-        where: {
-          status: 'CANCELLED',
-          cancelledAt: { gte: from, lte: to },
-        },
+        where: mergeRideWhere(
+          {
+            status: { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] },
+            completedAt: { gte: from, lte: to },
+          },
+          cityId,
+        ),
       }),
-      prisma.ride.count({ where: { createdAt: { gte: from, lte: to } } }),
+      prisma.ride.count({
+        where: mergeRideWhere(
+          {
+            status: 'CANCELLED',
+            cancelledAt: { gte: from, lte: to },
+          },
+          cityId,
+        ),
+      }),
+      prisma.ride.count({
+        where: mergeRideWhere({ createdAt: { gte: from, lte: to } }, cityId),
+      }),
       prisma.payment.aggregate({
         _sum: { amount: true },
         where: {
           status: { in: ['CAPTURED', 'AUTHORIZED'] },
           createdAt: { gte: from, lte: to },
+          ...paymentCityFilter,
         },
       }),
       prisma.commission.aggregate({
         _sum: { commissionAmount: true, pilotPayable: true },
-        where: { createdAt: { gte: from, lte: to } },
+        where: { createdAt: { gte: from, lte: to }, ...commissionCityFilter },
       }),
       prisma.commission.aggregate({
         _sum: { pilotPayable: true },
-        where: { createdAt: { gte: from, lte: to } },
+        where: { createdAt: { gte: from, lte: to }, ...commissionCityFilter },
       }),
       prisma.payment.count({ where: { status: { in: ['PENDING', 'CREATED'] } } }),
       prisma.pilotPayout.aggregate({
@@ -161,57 +278,121 @@ export class AdminService {
         where: { status: { in: ['PENDING', 'PROCESSING'] } },
       }),
       prisma.sOSIncident.count({
-        where: { status: { in: [...OPEN_SOS_STATUSES] } },
+        where: {
+          status: { in: [...OPEN_SOS_STATUSES] },
+          ...(cityId ? sosWithinCityWhere(cityId) : {}),
+        },
       }),
       prisma.pilotVerification.count({
         where: { status: { in: [DocumentStatus.PENDING] } },
       }),
       prisma.ride.groupBy({
         by: ['mode'],
-        where: { createdAt: { gte: from, lte: to } },
+        where: mergeRideWhere({ createdAt: { gte: from, lte: to } }, cityId),
         _count: { _all: true },
       }),
-      prisma.$queryRaw<Array<{ hour: number; count: bigint }>>`
-        SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'UTC')::int AS hour,
-               COUNT(*)::bigint AS count
-        FROM rides
-        WHERE created_at >= ${from} AND created_at <= ${to}
-        GROUP BY 1
-        ORDER BY 1
-      `,
+      bounds
+        ? prisma.$queryRaw<Array<{ hour: number; count: bigint }>>`
+            SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'UTC')::int AS hour,
+                   COUNT(*)::bigint AS count
+            FROM rides
+            WHERE created_at >= ${from}
+              AND created_at <= ${to}
+              AND pickup_lat >= ${bounds.swLat}
+              AND pickup_lat <= ${bounds.neLat}
+              AND pickup_lng >= ${bounds.swLng}
+              AND pickup_lng <= ${bounds.neLng}
+            GROUP BY 1
+            ORDER BY 1
+          `
+        : prisma.$queryRaw<Array<{ hour: number; count: bigint }>>`
+            SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE 'UTC')::int AS hour,
+                   COUNT(*)::bigint AS count
+            FROM rides
+            WHERE created_at >= ${from} AND created_at <= ${to}
+            GROUP BY 1
+            ORDER BY 1
+          `,
     ]);
 
-    const rideVolumeByDay = await prisma.$queryRaw<
-      Array<{ day: Date; count: bigint; completed: bigint; cancelled: bigint }>
-    >`
-      SELECT date_trunc('day', created_at) AS day,
-             COUNT(*)::bigint AS count,
-             COUNT(*) FILTER (
-               WHERE status IN ('COMPLETED','PAYMENT_PENDING','PAID','SETTLED')
-             )::bigint AS completed,
-             COUNT(*) FILTER (WHERE status = 'CANCELLED')::bigint AS cancelled
-      FROM rides
-      WHERE created_at >= ${from} AND created_at <= ${to}
-      GROUP BY 1
-      ORDER BY 1
-    `;
+    const rideVolumeByDay = bounds
+      ? await prisma.$queryRaw<
+          Array<{ day: Date; count: bigint; completed: bigint; cancelled: bigint }>
+        >`
+          SELECT date_trunc('day', created_at) AS day,
+                 COUNT(*)::bigint AS count,
+                 COUNT(*) FILTER (
+                   WHERE status IN ('COMPLETED','PAYMENT_PENDING','PAID','SETTLED')
+                 )::bigint AS completed,
+                 COUNT(*) FILTER (WHERE status = 'CANCELLED')::bigint AS cancelled
+          FROM rides
+          WHERE created_at >= ${from}
+            AND created_at <= ${to}
+            AND pickup_lat >= ${bounds.swLat}
+            AND pickup_lat <= ${bounds.neLat}
+            AND pickup_lng >= ${bounds.swLng}
+            AND pickup_lng <= ${bounds.neLng}
+          GROUP BY 1
+          ORDER BY 1
+        `
+      : await prisma.$queryRaw<
+          Array<{ day: Date; count: bigint; completed: bigint; cancelled: bigint }>
+        >`
+          SELECT date_trunc('day', created_at) AS day,
+                 COUNT(*)::bigint AS count,
+                 COUNT(*) FILTER (
+                   WHERE status IN ('COMPLETED','PAYMENT_PENDING','PAID','SETTLED')
+                 )::bigint AS completed,
+                 COUNT(*) FILTER (WHERE status = 'CANCELLED')::bigint AS cancelled
+          FROM rides
+          WHERE created_at >= ${from} AND created_at <= ${to}
+          GROUP BY 1
+          ORDER BY 1
+        `;
 
-    const revenueByDay = await prisma.$queryRaw<
-      Array<{ day: Date; gross: Prisma.Decimal | null; commission: Prisma.Decimal | null }>
-    >`
-      SELECT date_trunc('day', p.created_at) AS day,
-             COALESCE(SUM(p.amount), 0) AS gross,
-             COALESCE(SUM(c.commission_amount), 0) AS commission
-      FROM payments p
-      LEFT JOIN commissions c ON c.ride_id = p.ride_id
-      WHERE p.created_at >= ${from}
-        AND p.created_at <= ${to}
-        AND p.status IN ('CAPTURED','AUTHORIZED')
-      GROUP BY 1
-      ORDER BY 1
-    `;
+    const revenueByDay = bounds
+      ? await prisma.$queryRaw<
+          Array<{ day: Date; gross: Prisma.Decimal | null; commission: Prisma.Decimal | null }>
+        >`
+          SELECT date_trunc('day', p.created_at) AS day,
+                 COALESCE(SUM(p.amount), 0) AS gross,
+                 COALESCE(SUM(c.commission_amount), 0) AS commission
+          FROM payments p
+          INNER JOIN rides r ON r.id = p.ride_id
+          LEFT JOIN commissions c ON c.ride_id = p.ride_id
+          WHERE p.created_at >= ${from}
+            AND p.created_at <= ${to}
+            AND p.status IN ('CAPTURED','AUTHORIZED')
+            AND r.pickup_lat >= ${bounds.swLat}
+            AND r.pickup_lat <= ${bounds.neLat}
+            AND r.pickup_lng >= ${bounds.swLng}
+            AND r.pickup_lng <= ${bounds.neLng}
+          GROUP BY 1
+          ORDER BY 1
+        `
+      : await prisma.$queryRaw<
+          Array<{ day: Date; gross: Prisma.Decimal | null; commission: Prisma.Decimal | null }>
+        >`
+          SELECT date_trunc('day', p.created_at) AS day,
+                 COALESCE(SUM(p.amount), 0) AS gross,
+                 COALESCE(SUM(c.commission_amount), 0) AS commission
+          FROM payments p
+          LEFT JOIN commissions c ON c.ride_id = p.ride_id
+          WHERE p.created_at >= ${from}
+            AND p.created_at <= ${to}
+            AND p.status IN ('CAPTURED','AUTHORIZED')
+          GROUP BY 1
+          ORDER BY 1
+        `;
 
-    const registrationsByDay = await buildRegistrationSeries(from, to);
+    const [registrationsByDay, recentEvents, pendingVehicles, unassignedVehicles] =
+      await Promise.all([
+        buildRegistrationSeries(from, to),
+        fetchOperationalEvents(20),
+        prisma.vehicle.count({ where: { status: 'PENDING' } }),
+        // Vehicle.pilotId is required in schema — no unassigned fleet rows; count stays 0.
+        Promise.resolve(0),
+      ]);
 
     const demandByHour = Array.from({ length: 24 }, (_, hour) => ({
       hour,
@@ -220,6 +401,7 @@ export class AdminService {
 
     return {
       range: { from: from.toISOString(), to: to.toISOString() },
+      cityId: cityId ?? null,
       kpis: {
         totalCustomers,
         activeCustomers,
@@ -273,6 +455,11 @@ export class AdminService {
           count: m._count._all,
         })),
       },
+      events: recentEvents,
+      fleetAttention: {
+        pendingVehicles,
+        unassignedVehicles,
+      },
       // Back-compat with existing Admin FE fields
       ridesToday: completedRidesToday + cancelledRidesToday + activeRides,
       activePilots: onlinePilots,
@@ -282,18 +469,33 @@ export class AdminService {
     };
   }
 
-  async liveOperations() {
+  async liveOperations(query: { cityId?: string } = {}) {
+    const cityId = parseAdminCityIdParam(query.cityId);
+    const GPS_STALE_MS = gpsStaleMs();
     const staleBefore = new Date(Date.now() - GPS_STALE_MS);
 
-    const [activeRides, openSos, onlinePilots] = await Promise.all([
+    const serviceZoneWhere: Prisma.ServiceZoneWhereInput = { isActive: true };
+    if (cityId) {
+      const cityName = requireFlytCity(cityId).name;
+      // Prefer cityId FK; also match legacy display-name rows so Kolkata zones are not dropped.
+      serviceZoneWhere.OR = [
+        { cityId },
+        { city: { equals: cityName, mode: 'insensitive' } },
+      ];
+    }
+
+    const [activeRides, openSos, onlinePilots, configuredZones] = await Promise.all([
       prisma.ride.findMany({
-        where: { status: { in: [...ACTIVE_RIDE_STATUSES] } },
+        where: mergeRideWhere({ status: { in: [...ACTIVE_RIDE_STATUSES] } }, cityId),
         include: rideListInclude,
         orderBy: { createdAt: 'desc' },
         take: 200,
       }),
       prisma.sOSIncident.findMany({
-        where: { status: { in: [...OPEN_SOS_STATUSES] } },
+        where: {
+          status: { in: [...OPEN_SOS_STATUSES] },
+          ...(cityId ? sosWithinCityWhere(cityId) : {}),
+        },
         orderBy: { createdAt: 'desc' },
         take: 100,
         select: {
@@ -313,6 +515,7 @@ export class AdminService {
       prisma.pilot.findMany({
         where: {
           availability: { status: { in: ['ONLINE', 'BUSY'] } },
+          ...(cityId ? pilotWithinCityWhere(cityId) : {}),
         },
         include: {
           user: { select: { phone: true, status: true } },
@@ -323,8 +526,19 @@ export class AdminService {
             take: 1,
             include: { category: { select: { code: true, name: true } } },
           },
+          rides: {
+            where: { status: { in: [...ACTIVE_RIDE_STATUSES] } },
+            select: { id: true, status: true },
+            take: 1,
+            orderBy: { createdAt: 'desc' },
+          },
         },
         take: 500,
+      }),
+      prisma.serviceZone.findMany({
+        where: serviceZoneWhere,
+        select: { id: true, code: true, name: true, city: true, cityId: true },
+        orderBy: { name: 'asc' },
       }),
     ]);
 
@@ -332,6 +546,9 @@ export class AdminService {
       const pilotLoc = ride.pilot?.location;
       const recordedAt = pilotLoc?.recordedAt ?? null;
       const stale = !recordedAt || recordedAt < staleBefore;
+      const pickupLat = toFiniteCoord(ride.pickupLat);
+      const pickupLng = toFiniteCoord(ride.pickupLng);
+      const resolvedCity = resolveCityFromLatLngPair(pickupLat, pickupLng);
       return {
         id: ride.id,
         rideNumber: ride.rideNumber,
@@ -341,8 +558,13 @@ export class AdminService {
         scheduledPickupAt: ride.scheduledPickupAt,
         pickupAddress: ride.pickupAddress,
         dropAddress: ride.dropAddress,
-        pickupLat: Number(ride.pickupLat),
-        pickupLng: Number(ride.pickupLng),
+        pickupLat,
+        pickupLng,
+        cityId: resolvedCity?.cityId ?? null,
+        city: resolvedCity?.city ?? null,
+        state: resolvedCity?.state ?? null,
+        zoneId: ride.zoneId ?? ride.zone?.id ?? null,
+        zone: ride.zone ?? null,
         dropLat: Number(ride.dropLat),
         dropLng: Number(ride.dropLng),
         estimatedFare: Number(ride.estimatedFare),
@@ -355,26 +577,16 @@ export class AdminService {
               firstName: ride.pilot.firstName,
               lastName: ride.pilot.lastName,
               phone: ride.pilot.user?.phone ?? null,
-              location:
-                pilotLoc && !stale
-                  ? {
-                      latitude: Number(pilotLoc.latitude),
-                      longitude: Number(pilotLoc.longitude),
-                      heading: pilotLoc.heading != null ? Number(pilotLoc.heading) : null,
-                      speedMps: pilotLoc.speedMps != null ? Number(pilotLoc.speedMps) : null,
-                      recordedAt: pilotLoc.recordedAt,
-                      stale: false,
-                    }
-                  : pilotLoc
-                    ? {
-                        latitude: null,
-                        longitude: null,
-                        heading: null,
-                        speedMps: null,
-                        recordedAt: pilotLoc.recordedAt,
-                        stale: true,
-                      }
-                    : null,
+              location: pilotLoc
+                ? {
+                    latitude: toFiniteCoord(pilotLoc.latitude),
+                    longitude: toFiniteCoord(pilotLoc.longitude),
+                    heading: pilotLoc.heading != null ? Number(pilotLoc.heading) : null,
+                    speedMps: pilotLoc.speedMps != null ? Number(pilotLoc.speedMps) : null,
+                    recordedAt: pilotLoc.recordedAt,
+                    stale,
+                  }
+                : null,
             }
           : null,
         vehicle: ride.vehicle,
@@ -385,8 +597,16 @@ export class AdminService {
 
     const pilots = onlinePilots.map((p) => {
       const loc = p.location;
-      const stale = !loc?.recordedAt || loc.recordedAt < staleBefore;
+      const lat = loc ? toFiniteCoord(loc.latitude) : null;
+      const lng = loc ? toFiniteCoord(loc.longitude) : null;
+      const stale = !loc?.recordedAt || loc.recordedAt < staleBefore || lat == null || lng == null;
       const vehicle = p.vehicles[0] ?? null;
+      const activeRide = p.rides[0] ?? null;
+      const resolvedCity =
+        lat != null && lng != null ? resolveCityFromLatLngPair(lat, lng) : null;
+      // Prefer GPS-resolved city; fall back to profile city string so Admin can
+      // still label a Pilot whose last fix is temporarily outside a city bbox.
+      const profileCity = p.city?.trim() || null;
       return {
         id: p.id,
         firstName: p.firstName,
@@ -395,6 +615,10 @@ export class AdminService {
         status: p.status,
         availability: p.availability?.status ?? 'OFFLINE',
         sheEligible: p.sheEligible,
+        cityId: resolvedCity?.cityId ?? null,
+        city: resolvedCity?.city ?? profileCity,
+        state: resolvedCity?.state ?? null,
+        activeRide: activeRide ? { id: activeRide.id, status: activeRide.status } : null,
         vehicle: vehicle
           ? {
               id: vehicle.id,
@@ -402,38 +626,59 @@ export class AdminService {
               category: vehicle.category,
             }
           : null,
-        location:
-          loc && !stale
-            ? {
-                latitude: Number(loc.latitude),
-                longitude: Number(loc.longitude),
-                heading: loc.heading != null ? Number(loc.heading) : null,
-                speedMps: loc.speedMps != null ? Number(loc.speedMps) : null,
-                recordedAt: loc.recordedAt,
-                stale: false,
-              }
-            : {
-                latitude: null,
-                longitude: null,
-                heading: null,
-                speedMps: null,
-                recordedAt: loc?.recordedAt ?? null,
-                stale: true,
-              },
+        // Keep last known coords even when stale so Admin can show a stale layer —
+        // never invent coordinates; never claim stale GPS is live.
+        location: loc
+          ? {
+              latitude: lat,
+              longitude: lng,
+              heading: loc.heading != null ? Number(loc.heading) : null,
+              speedMps: loc.speedMps != null ? Number(loc.speedMps) : null,
+              accuracyM: loc.accuracyM != null ? Number(loc.accuracyM) : null,
+              recordedAt: loc.recordedAt,
+              stale,
+            }
+          : {
+              latitude: null,
+              longitude: null,
+              heading: null,
+              speedMps: null,
+              accuracyM: null,
+              recordedAt: null,
+              stale: true,
+            },
       };
     });
 
-    const sos = openSos.map((i) => ({
-      ...i,
-      lastLatitude: i.lastLatitude != null ? Number(i.lastLatitude) : null,
-      lastLongitude: i.lastLongitude != null ? Number(i.lastLongitude) : null,
-      triggerLatitude: i.triggerLatitude != null ? Number(i.triggerLatitude) : null,
-      triggerLongitude: i.triggerLongitude != null ? Number(i.triggerLongitude) : null,
-      locationStale: !i.lastLocationAt || i.lastLocationAt < staleBefore,
-    }));
+    const sos = openSos.map((i) => {
+      const resolvedCity = resolveSosCityFromIncident(i);
+      return {
+        ...i,
+        lastLatitude: toFiniteCoord(i.lastLatitude),
+        lastLongitude: toFiniteCoord(i.lastLongitude),
+        triggerLatitude: toFiniteCoord(i.triggerLatitude),
+        triggerLongitude: toFiniteCoord(i.triggerLongitude),
+        cityId: resolvedCity?.cityId ?? null,
+        city: resolvedCity?.city ?? null,
+        state: resolvedCity?.state ?? null,
+        locationStale: !i.lastLocationAt || i.lastLocationAt < staleBefore,
+      };
+    });
+
+    const byZone = buildLiveOperationsByZone(
+      rides.map((r) => ({
+        id: r.id,
+        status: r.status,
+        zoneId: r.zoneId,
+        zone: r.zone,
+      })),
+      sos.map((s) => ({ rideId: s.rideId })),
+      configuredZones,
+    );
 
     return {
       generatedAt: new Date().toISOString(),
+      cityId: cityId ?? null,
       gpsStaleAfterSeconds: GPS_STALE_MS / 1000,
       counts: {
         activeRides: rides.length,
@@ -451,6 +696,7 @@ export class AdminService {
       rides,
       pilots,
       sos,
+      byZone,
     };
   }
 
@@ -462,6 +708,7 @@ export class AdminService {
   }) {
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 200, 500);
+    const GPS_STALE_MS = gpsStaleMs();
     const staleBefore = new Date(Date.now() - GPS_STALE_MS);
 
     const availabilityFilter = query.availability
@@ -555,27 +802,28 @@ export class AdminService {
     q?: string;
     from?: string;
     to?: string;
+    cityId?: string;
     page?: number;
     limit?: number;
   }) {
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 100);
-    const where: Prisma.RideWhereInput = {};
-
+    const cityId = parseAdminCityIdParam(query.cityId);
+    const filters: Prisma.RideWhereInput = {};
     if (query.status) {
       const statuses = query.status.split(',').map((s) => s.trim().toUpperCase());
-      where.status = statuses.length > 1 ? { in: statuses as never } : (statuses[0] as never);
+      filters.status = statuses.length > 1 ? { in: statuses as never } : (statuses[0] as never);
     }
-    if (query.rideType) where.rideType = query.rideType.toUpperCase() as never;
-    if (query.mode) where.mode = query.mode.toUpperCase() as never;
+    if (query.rideType) filters.rideType = query.rideType.toUpperCase() as never;
+    if (query.mode) filters.mode = query.mode.toUpperCase() as never;
     if (query.from || query.to) {
-      where.createdAt = {};
-      if (query.from) where.createdAt.gte = new Date(query.from);
-      if (query.to) where.createdAt.lte = new Date(query.to);
+      filters.createdAt = {};
+      if (query.from) filters.createdAt.gte = new Date(query.from);
+      if (query.to) filters.createdAt.lte = new Date(query.to);
     }
     if (query.q?.trim()) {
       const q = query.q.trim();
-      where.OR = [
+      filters.OR = [
         { rideNumber: { contains: q, mode: 'insensitive' } },
         { pickupAddress: { contains: q, mode: 'insensitive' } },
         { dropAddress: { contains: q, mode: 'insensitive' } },
@@ -589,9 +837,11 @@ export class AdminService {
       ];
       // UUID exact match
       if (/^[0-9a-f-]{36}$/i.test(q)) {
-        where.OR.push({ id: q });
+        filters.OR.push({ id: q });
       }
     }
+
+    const where = mergeRideWhere(filters, cityId);
 
     const [items, total] = await Promise.all([
       prisma.ride.findMany({
@@ -604,7 +854,136 @@ export class AdminService {
       prisma.ride.count({ where }),
     ]);
 
-    return { items, total, page, limit };
+    return {
+      items: items.map(mapAdminRideListItem),
+      total,
+      page,
+      limit,
+      cityId: cityId ?? null,
+    };
+  }
+
+  async getAnalyticsBundle(query: {
+    cityId?: string;
+    zoneId?: string;
+    from?: string;
+    to?: string;
+  }) {
+    return analyticsBundleService.getBundle(query);
+  }
+
+  async getZoneAnalytics(query: { cityId: string; from?: string; to?: string }) {
+    const cityId = parseAdminCityIdParam(query.cityId);
+    if (!cityId) {
+      throw AppError.validation('cityId is required for zone analytics');
+    }
+    const { from, to } = resolveRange(query.from, query.to);
+    const items = await analyticsBundleService.getEnrichedZoneAnalyticsItems(
+      cityId,
+      from,
+      to,
+    );
+
+    return {
+      cityId,
+      range: { from: from.toISOString(), to: to.toISOString() },
+      items: items.map((row) => ({
+        zoneId: row.zoneId,
+        code: row.code,
+        name: row.name,
+        city: row.city,
+        ridesToday: row.ridesToday,
+        ridesInRange: row.ridesInRange,
+        completedRides: row.completedRides,
+        cancelledRides: row.cancelledRides,
+        grossBookingValue: row.grossBookingValue,
+        onlinePilots: row.onlinePilots,
+        pendingVerifications: row.pendingVerifications,
+        customers: row.customers,
+        pilots: row.pilots,
+        customersOnboardedInPeriod: row.customersOnboardedInPeriod,
+        pilotsOnboardedInPeriod: row.pilotsOnboardedInPeriod,
+        searching: row.searching,
+        active: row.active,
+        demandLevel: row.demandLevel,
+      })),
+    };
+  }
+
+  async getCitySnapshot(query: { cityId?: string; from?: string; to?: string } = {}) {
+    const cityId = parseAdminCityIdParam(query.cityId);
+    const { from, to } = resolveRange(query.from, query.to);
+    const todayStart = startOfOpsDay();
+    const todayEnd = endOfOpsDay();
+
+    const completedStatuses = ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] as const;
+    const rideScope = (extra: Prisma.RideWhereInput) => mergeRideWhere(extra, cityId);
+
+    const [
+      rides,
+      completed,
+      cancelled,
+      activeRides,
+      gbvAgg,
+      onlinePilots,
+    ] = await Promise.all([
+      prisma.ride.count({ where: rideScope({ createdAt: { gte: from, lte: to } }) }),
+      prisma.ride.count({
+        where: rideScope({
+          status: { in: [...completedStatuses] },
+          completedAt: { gte: from, lte: to },
+        }),
+      }),
+      prisma.ride.count({
+        where: rideScope({
+          status: 'CANCELLED',
+          cancelledAt: { gte: from, lte: to },
+        }),
+      }),
+      prisma.ride.count({
+        where: rideScope({ status: { in: [...ACTIVE_RIDE_STATUSES] } }),
+      }),
+      prisma.payment.aggregate({
+        _sum: { amount: true },
+        where: {
+          status: { in: ['CAPTURED', 'AUTHORIZED'] },
+          createdAt: { gte: from, lte: to },
+          ...(cityId ? { ride: ridePickupWithinCityWhere(cityId) } : {}),
+        },
+      }),
+      cityId
+        ? prisma.pilot.count({
+            where: { availability: { status: 'ONLINE' }, ...pilotWithinCityWhere(cityId) },
+          })
+        : prisma.pilotAvailability.count({ where: { status: 'ONLINE' } }),
+    ]);
+
+    const [ridesToday, enrichment] = await Promise.all([
+      prisma.ride.count({
+        where: rideScope({ createdAt: { gte: todayStart, lte: todayEnd } }),
+      }),
+      getCitySnapshotEnrichment(cityId, from, to),
+    ]);
+
+    const outcomeRates = rideOutcomeRates(completed, cancelled);
+
+    return {
+      cityId: cityId ?? null,
+      range: { from: from.toISOString(), to: to.toISOString() },
+      rides,
+      ridesToday,
+      completed,
+      cancelled,
+      grossBookingValue: Number(gbvAgg._sum.amount ?? 0),
+      onlinePilots,
+      activeRides,
+      searchingRides: enrichment.searchingRides,
+      customersOnboardedInPeriod: enrichment.customersOnboardedInPeriod,
+      pilotsOnboardedInPeriod: enrichment.pilotsOnboardedInPeriod,
+      completionRate: rides > 0 ? completed / rides : 0,
+      completionRatePct: outcomeRates.completionRatePct,
+      cancellationRatePct: outcomeRates.cancellationRatePct,
+    };
   }
 
   async getScheduleSettings() {
@@ -625,6 +1004,14 @@ export class AdminService {
     page?: number;
     limit?: number;
   }) {
+    // Clear ghost ONLINE rows before Admin reads the fleet list.
+    try {
+      const { pilotsService } = await import('../pilots/pilots.service');
+      await pilotsService.reconcileStaleOnlinePresence();
+    } catch {
+      // Best-effort — listing must still succeed.
+    }
+
     const page = query.page ?? 1;
     const limit = Math.min(query.limit ?? 20, 100);
     const where: Prisma.PilotWhereInput = {};
@@ -641,6 +1028,7 @@ export class AdminService {
       where.OR = [
         { firstName: { contains: q, mode: 'insensitive' } },
         { lastName: { contains: q, mode: 'insensitive' } },
+        { pilotNumber: { contains: q, mode: 'insensitive' } },
         { user: { phone: { contains: q } } },
         { user: { email: { contains: q, mode: 'insensitive' } } },
       ];
@@ -667,12 +1055,30 @@ export class AdminService {
       prisma.pilot.count({ where }),
     ]);
 
-    return { items, total, page, limit };
+    const enriched = items.map((pilot) => {
+      const lat = toFiniteCoord(pilot.location?.latitude);
+      const lng = toFiniteCoord(pilot.location?.longitude);
+      const fromGps =
+        lat != null && lng != null ? resolveCityFromLatLngPair(lat, lng) : null;
+      const city = pilot.city?.trim() || fromGps?.city || null;
+      return { ...pilot, city };
+    });
+
+    return { items: enriched, total, page, limit };
   }
 
   async getPilotDetail(pilotId: string) {
-    const pilot = await prisma.pilot.findUnique({
-      where: { id: pilotId },
+    try {
+      const { pilotsService } = await import('../pilots/pilots.service');
+      await pilotsService.reconcileStaleOnlinePresence();
+    } catch {
+      // Best-effort.
+    }
+
+    const pilot = await prisma.pilot.findFirst({
+      where: {
+        OR: [{ id: pilotId }, { pilotNumber: pilotId }],
+      },
       include: {
         user: { select: { id: true, phone: true, email: true, status: true, createdAt: true } },
         availability: true,
@@ -727,7 +1133,7 @@ export class AdminService {
       }),
     ]);
 
-    const staleBefore = new Date(Date.now() - GPS_STALE_MS);
+    const staleBefore = new Date(Date.now() - gpsStaleMs());
     const loc = pilot.location;
     const stale = !loc?.recordedAt || loc.recordedAt < staleBefore;
 
@@ -746,8 +1152,20 @@ export class AdminService {
       };
     });
 
+    const lat = toFiniteCoord(loc?.latitude);
+    const lng = toFiniteCoord(loc?.longitude);
+    const fromGps =
+      lat != null && lng != null ? resolveCityFromLatLngPair(lat, lng) : null;
+    const city = pilot.city?.trim() || fromGps?.city || null;
+
+    // Persist resolved city when missing so subsequent list/detail reads stay consistent.
+    if (!pilot.city?.trim() && city) {
+      void prisma.pilot.update({ where: { id: pilot.id }, data: { city } }).catch(() => undefined);
+    }
+
     return {
       ...pilot,
+      city,
       documents,
       ratingAvg: Number(pilot.ratingAvg),
       location: loc
@@ -968,6 +1386,7 @@ export class AdminService {
       where.OR = [
         { firstName: { contains: q, mode: 'insensitive' } },
         { lastName: { contains: q, mode: 'insensitive' } },
+        { customerNumber: { contains: q, mode: 'insensitive' } },
         { user: { phone: { contains: q } } },
         { user: { email: { contains: q, mode: 'insensitive' } } },
       ];
@@ -1041,8 +1460,10 @@ export class AdminService {
   }
 
   async getCustomerDetail(customerId: string) {
-    const customer = await prisma.customer.findUnique({
-      where: { id: customerId },
+    const customer = await prisma.customer.findFirst({
+      where: {
+        OR: [{ id: customerId }, { customerNumber: customerId }],
+      },
       include: {
         user: { select: { id: true, phone: true, email: true, status: true, createdAt: true } },
         modeEligibilities: true,
@@ -1411,7 +1832,7 @@ export class AdminService {
     const { startOtpHash: _otp, ...safe } = ride;
     void _otp;
 
-    const staleBefore = new Date(Date.now() - GPS_STALE_MS);
+    const staleBefore = new Date(Date.now() - gpsStaleMs());
     const loc = ride.pilot?.location;
     const stale = !loc?.recordedAt || loc.recordedAt < staleBefore;
 
@@ -1426,6 +1847,17 @@ export class AdminService {
       estimatedFare: Number(ride.estimatedFare),
       finalFare: ride.finalFare != null ? Number(ride.finalFare) : null,
       distanceKm: ride.distanceKm != null ? Number(ride.distanceKm) : null,
+      ...(() => {
+        const resolved = resolveRideCityFromLatLng(
+          Number(ride.pickupLat),
+          Number(ride.pickupLng),
+        );
+        return {
+          cityId: resolved?.cityId ?? null,
+          city: resolved?.city ?? null,
+          state: resolved?.state ?? null,
+        };
+      })(),
       pilotLiveLocation:
         loc && !stale
           ? {
@@ -1637,14 +2069,29 @@ export class AdminService {
       if (query.to) where.scheduledPickupAt.lte = new Date(query.to);
     }
 
-    const attention = (query.attention ?? 'upcoming').toLowerCase();
+    const attention = (query.attention ?? 'all').toLowerCase();
+    const opsDayStart = startOfOpsDay(now);
+    const opsDayEnd = new Date(opsDayStart.getTime() + 24 * 60 * 60 * 1000 - 1);
+
     switch (attention) {
       case 'today': {
-        const start = startOfUtcDay(now);
-        const end = endOfUtcDay(start);
-        where.scheduledPickupAt = { gte: start, lte: end };
+        where.scheduledPickupAt = { gte: opsDayStart, lte: opsDayEnd };
         where.status = {
-          in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'],
+          in: [
+            'SCHEDULED',
+            'REQUESTED',
+            'SEARCHING',
+            'OFFERED',
+            'ACCEPTED',
+            'ARRIVED',
+            'IN_PROGRESS',
+            'COMPLETED',
+            'PAYMENT_PENDING',
+            'PAID',
+            'NO_PILOT_FOUND',
+            'CANCELLED',
+            'EXPIRED',
+          ],
         };
         break;
       }
@@ -1663,7 +2110,6 @@ export class AdminService {
         break;
       case 'failed':
         where.status = { in: ['NO_PILOT_FOUND', 'EXPIRED', 'CANCELLED'] };
-        where.rideType = 'SCHEDULED';
         break;
       case 'completed':
         where.status = { in: ['COMPLETED', 'PAYMENT_PENDING', 'PAID', 'SETTLED'] };
@@ -1672,19 +2118,27 @@ export class AdminService {
         where.status = 'CANCELLED';
         break;
       case 'upcoming':
-      default:
         where.scheduledPickupAt = { gte: now };
         where.status = {
           in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED', 'ARRIVED'],
         };
         break;
+      case 'all':
+      default:
+        // Full scheduled history + live bookings — Admin must always see created rides.
+        break;
     }
 
-    const [items, total, attentionCounts] = await Promise.all([
+    const orderBy: Prisma.RideOrderByWithRelationInput[] =
+      attention === 'upcoming' || attention === 'unassigned' || attention === 'dispatching'
+        ? [{ scheduledPickupAt: 'asc' }, { createdAt: 'desc' }]
+        : [{ scheduledPickupAt: 'desc' }, { createdAt: 'desc' }];
+
+    const [rows, total, attentionCounts] = await Promise.all([
       prisma.ride.findMany({
         where,
         include: rideListInclude,
-        orderBy: [{ scheduledPickupAt: 'asc' }, { createdAt: 'desc' }],
+        orderBy,
         skip: (page - 1) * limit,
         take: limit,
       }),
@@ -1692,6 +2146,7 @@ export class AdminService {
       this.scheduledAttentionCounts(now),
     ]);
 
+    const items = rows.map(mapAdminRideListItem);
     return { items, total, page, limit, attentionCounts };
   }
 
@@ -2021,8 +2476,91 @@ export class AdminService {
     });
   }
 
-  async listPricingConfigurations() {
+  private mapPricingConfig(c: {
+    id: string;
+    serviceCategoryId: string;
+    vehicleCategoryId: string;
+    cityId?: string | null;
+    zoneId: string | null;
+    currency: string;
+    baseFare: Prisma.Decimal | number;
+    perKmRate: Prisma.Decimal | number;
+    perMinuteRate: Prisma.Decimal | number;
+    waitingPerMinute: Prisma.Decimal | number;
+    freeWaitingMinutes?: number;
+    bookingFee?: Prisma.Decimal | number;
+    nightSurchargePercent?: Prisma.Decimal | number;
+    nightStartMinute?: number | null;
+    nightEndMinute?: number | null;
+    airportSurcharge?: Prisma.Decimal | number;
+    taxPercent?: Prisma.Decimal | number;
+    minimumFare: Prisma.Decimal | number;
+    cancellationFee: Prisma.Decimal | number;
+    commissionPercent: Prisma.Decimal | number;
+    isActive: boolean;
+    version?: number;
+    effectiveFrom: Date;
+    effectiveTo: Date | null;
+    createdAt: Date;
+    updatedAt: Date;
+    serviceCategory?: { id: string; code: string; name: string } | null;
+    vehicleCategory?: { id: string; code: string; name: string } | null;
+    zone?: { id: string; code: string; name: string } | null;
+  }) {
+    return {
+      ...c,
+      baseFare: Number(c.baseFare),
+      perKmRate: Number(c.perKmRate),
+      perMinuteRate: Number(c.perMinuteRate),
+      waitingPerMinute: Number(c.waitingPerMinute),
+      freeWaitingMinutes: Number(c.freeWaitingMinutes ?? 0),
+      bookingFee: Number(c.bookingFee ?? 0),
+      nightSurchargePercent: Number(c.nightSurchargePercent ?? 0),
+      nightStartMinute: c.nightStartMinute ?? null,
+      nightEndMinute: c.nightEndMinute ?? null,
+      airportSurcharge: Number(c.airportSurcharge ?? 0),
+      taxPercent: Number(c.taxPercent ?? 0),
+      minimumFare: Number(c.minimumFare),
+      cancellationFee: Number(c.cancellationFee),
+      commissionPercent: Number(c.commissionPercent),
+      version: c.version ?? 1,
+      cityId: c.cityId ?? null,
+      effectiveFrom: c.effectiveFrom.toISOString(),
+      effectiveTo: c.effectiveTo?.toISOString() ?? null,
+      createdAt: c.createdAt.toISOString(),
+      updatedAt: c.updatedAt.toISOString(),
+    };
+  }
+
+  async listPricingConfigurations(filters?: {
+    q?: string;
+    isActive?: boolean;
+    serviceCategoryId?: string;
+    vehicleCategoryId?: string;
+    zoneId?: string | null;
+    cityId?: string;
+  }) {
+    const where: Prisma.PricingConfigurationWhereInput = {};
+    if (filters?.isActive != null) where.isActive = filters.isActive;
+    if (filters?.serviceCategoryId) where.serviceCategoryId = filters.serviceCategoryId;
+    if (filters?.vehicleCategoryId) where.vehicleCategoryId = filters.vehicleCategoryId;
+    if (filters?.cityId) where.cityId = filters.cityId;
+    if (filters?.zoneId === null) where.zoneId = null;
+    else if (filters?.zoneId) where.zoneId = filters.zoneId;
+    if (filters?.q?.trim()) {
+      const q = filters.q.trim();
+      where.OR = [
+        { serviceCategory: { name: { contains: q, mode: 'insensitive' } } },
+        { serviceCategory: { code: { contains: q, mode: 'insensitive' } } },
+        { vehicleCategory: { name: { contains: q, mode: 'insensitive' } } },
+        { vehicleCategory: { code: { contains: q, mode: 'insensitive' } } },
+        { zone: { name: { contains: q, mode: 'insensitive' } } },
+        { zone: { code: { contains: q, mode: 'insensitive' } } },
+      ];
+    }
+
     const items = await prisma.pricingConfiguration.findMany({
+      where,
       include: {
         serviceCategory: { select: { id: true, code: true, name: true } },
         vehicleCategory: { select: { id: true, code: true, name: true } },
@@ -2031,16 +2569,244 @@ export class AdminService {
       orderBy: [{ isActive: 'desc' }, { updatedAt: 'desc' }],
     });
 
-    return items.map((c) => ({
-      ...c,
-      baseFare: Number(c.baseFare),
-      perKmRate: Number(c.perKmRate),
-      perMinuteRate: Number(c.perMinuteRate),
-      waitingPerMinute: Number(c.waitingPerMinute),
-      minimumFare: Number(c.minimumFare),
-      cancellationFee: Number(c.cancellationFee),
-      commissionPercent: Number(c.commissionPercent),
-    }));
+    return items.map((c) => this.mapPricingConfig(c));
+  }
+
+  async getPricingCatalog() {
+    const [serviceCategories, vehicleCategories, zones] = await Promise.all([
+      prisma.serviceCategory.findMany({
+        where: { isActive: true },
+        select: { id: true, code: true, name: true, vehicleCategoryId: true },
+        orderBy: { name: 'asc' },
+      }),
+      prisma.vehicleCategory.findMany({
+        where: { isActive: true },
+        select: { id: true, code: true, name: true },
+        orderBy: { name: 'asc' },
+      }),
+      prisma.serviceZone.findMany({
+        where: { isActive: true },
+        select: { id: true, code: true, name: true, cityId: true, city: true },
+        orderBy: { name: 'asc' },
+      }),
+    ]);
+    return { serviceCategories, vehicleCategories, zones };
+  }
+
+  private assertNightWindow(start?: number | null, end?: number | null) {
+    if (start == null && end == null) return;
+    if (start == null || end == null) {
+      throw AppError.validation('Both nightStartMinute and nightEndMinute are required together');
+    }
+    if (start < 0 || start > 1440 || end < 0 || end > 1440) {
+      throw AppError.validation('Night window minutes must be between 0 and 1440');
+    }
+  }
+
+  async createPricingConfiguration(
+    input: {
+      serviceCategoryId: string;
+      vehicleCategoryId: string;
+      cityId?: string | null;
+      zoneId?: string | null;
+      currency?: string;
+      baseFare: number;
+      perKmRate: number;
+      perMinuteRate: number;
+      waitingPerMinute?: number;
+      freeWaitingMinutes?: number;
+      bookingFee?: number;
+      nightSurchargePercent?: number;
+      nightStartMinute?: number | null;
+      nightEndMinute?: number | null;
+      airportSurcharge?: number;
+      taxPercent?: number;
+      minimumFare: number;
+      cancellationFee?: number;
+      commissionPercent: number;
+      isActive?: boolean;
+      effectiveFrom?: string;
+      effectiveTo?: string | null;
+    },
+    adminUserId: string,
+  ) {
+    const [service, vehicle] = await Promise.all([
+      prisma.serviceCategory.findUnique({ where: { id: input.serviceCategoryId } }),
+      prisma.vehicleCategory.findUnique({ where: { id: input.vehicleCategoryId } }),
+    ]);
+    if (!service) throw AppError.badRequest('Invalid service category');
+    if (!vehicle) throw AppError.badRequest('Invalid vehicle category');
+    let cityId = input.cityId ?? null;
+    if (input.zoneId) {
+      const zone = await prisma.serviceZone.findUnique({ where: { id: input.zoneId } });
+      if (!zone) throw AppError.badRequest('Invalid service zone');
+      if (!cityId && zone.cityId) cityId = zone.cityId;
+    }
+    if (cityId) {
+      const city = await prisma.operatingCity.findUnique({ where: { id: cityId } });
+      if (!city) throw AppError.badRequest('Invalid city');
+    }
+    if (input.commissionPercent < 0 || input.commissionPercent > 100) {
+      throw AppError.validation('commissionPercent must be between 0 and 100');
+    }
+    if (input.taxPercent != null && (input.taxPercent < 0 || input.taxPercent > 100)) {
+      throw AppError.validation('taxPercent must be between 0 and 100');
+    }
+    if (
+      input.nightSurchargePercent != null &&
+      (input.nightSurchargePercent < 0 || input.nightSurchargePercent > 100)
+    ) {
+      throw AppError.validation('nightSurchargePercent must be between 0 and 100');
+    }
+    this.assertNightWindow(input.nightStartMinute, input.nightEndMinute);
+    for (const [key, value] of Object.entries({
+      baseFare: input.baseFare,
+      perKmRate: input.perKmRate,
+      perMinuteRate: input.perMinuteRate,
+      minimumFare: input.minimumFare,
+      waitingPerMinute: input.waitingPerMinute ?? 0,
+      freeWaitingMinutes: input.freeWaitingMinutes ?? 0,
+      bookingFee: input.bookingFee ?? 0,
+      airportSurcharge: input.airportSurcharge ?? 0,
+      cancellationFee: input.cancellationFee ?? 0,
+    })) {
+      if (value < 0) throw AppError.validation(`${key} cannot be negative`);
+    }
+
+    const effectiveFrom = input.effectiveFrom ? new Date(input.effectiveFrom) : new Date();
+    const effectiveTo = input.effectiveTo ? new Date(input.effectiveTo) : null;
+    if (effectiveTo && effectiveTo <= effectiveFrom) {
+      throw AppError.validation('effectiveTo must be after effectiveFrom');
+    }
+
+    if (input.isActive !== false) {
+      const overlap = await prisma.pricingConfiguration.findFirst({
+        where: {
+          serviceCategoryId: input.serviceCategoryId,
+          vehicleCategoryId: input.vehicleCategoryId,
+          zoneId: input.zoneId ?? null,
+          cityId: cityId,
+          isActive: true,
+          OR: [{ effectiveTo: null }, { effectiveTo: { gt: effectiveFrom } }],
+          effectiveFrom: { lt: effectiveTo ?? new Date('9999-12-31') },
+        },
+      });
+      if (overlap) {
+        throw AppError.conflict(
+          'An active rate card already overlaps for this city/zone/service/vehicle window',
+        );
+      }
+    }
+
+    const admin = await prisma.admin.findUnique({ where: { userId: adminUserId } });
+
+    const created = await prisma.$transaction(async (tx) => {
+      const row = await tx.pricingConfiguration.create({
+        data: {
+          serviceCategoryId: input.serviceCategoryId,
+          vehicleCategoryId: input.vehicleCategoryId,
+          cityId,
+          zoneId: input.zoneId ?? null,
+          currency: input.currency ?? 'INR',
+          baseFare: input.baseFare,
+          perKmRate: input.perKmRate,
+          perMinuteRate: input.perMinuteRate,
+          waitingPerMinute: input.waitingPerMinute ?? 0,
+          freeWaitingMinutes: input.freeWaitingMinutes ?? 0,
+          bookingFee: input.bookingFee ?? 0,
+          nightSurchargePercent: input.nightSurchargePercent ?? 0,
+          nightStartMinute: input.nightStartMinute ?? null,
+          nightEndMinute: input.nightEndMinute ?? null,
+          airportSurcharge: input.airportSurcharge ?? 0,
+          taxPercent: input.taxPercent ?? 0,
+          minimumFare: input.minimumFare,
+          cancellationFee: input.cancellationFee ?? 0,
+          commissionPercent: input.commissionPercent,
+          isActive: input.isActive ?? true,
+          version: 1,
+          createdByAdminId: admin?.id ?? null,
+          updatedByAdminId: admin?.id ?? null,
+          effectiveFrom,
+          effectiveTo,
+        },
+        include: {
+          serviceCategory: { select: { id: true, code: true, name: true } },
+          vehicleCategory: { select: { id: true, code: true, name: true } },
+          zone: { select: { id: true, code: true, name: true } },
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorId: adminUserId,
+          action: 'PRICING_CONFIGURATION_CREATED',
+          entityType: 'PricingConfiguration',
+          entityId: row.id,
+          metadata: {
+            serviceCategoryId: row.serviceCategoryId,
+            vehicleCategoryId: row.vehicleCategoryId,
+            cityId: row.cityId,
+            zoneId: row.zoneId,
+            baseFare: Number(row.baseFare),
+            perKmRate: Number(row.perKmRate),
+            bookingFee: Number(row.bookingFee),
+            commissionPercent: Number(row.commissionPercent),
+            version: row.version,
+          },
+        },
+      });
+      return row;
+    });
+
+    return this.mapPricingConfig(created);
+  }
+
+  async duplicatePricingConfiguration(configId: string, adminUserId: string) {
+    const existing = await prisma.pricingConfiguration.findUnique({ where: { id: configId } });
+    if (!existing) throw AppError.notFound('Pricing configuration not found');
+    return this.createPricingConfiguration(
+      {
+        serviceCategoryId: existing.serviceCategoryId,
+        vehicleCategoryId: existing.vehicleCategoryId,
+        cityId: existing.cityId,
+        zoneId: existing.zoneId,
+        currency: existing.currency,
+        baseFare: Number(existing.baseFare),
+        perKmRate: Number(existing.perKmRate),
+        perMinuteRate: Number(existing.perMinuteRate),
+        waitingPerMinute: Number(existing.waitingPerMinute),
+        freeWaitingMinutes: existing.freeWaitingMinutes,
+        bookingFee: Number(existing.bookingFee),
+        nightSurchargePercent: Number(existing.nightSurchargePercent),
+        nightStartMinute: existing.nightStartMinute,
+        nightEndMinute: existing.nightEndMinute,
+        airportSurcharge: Number(existing.airportSurcharge),
+        taxPercent: Number(existing.taxPercent),
+        minimumFare: Number(existing.minimumFare),
+        cancellationFee: Number(existing.cancellationFee),
+        commissionPercent: Number(existing.commissionPercent),
+        isActive: false,
+      },
+      adminUserId,
+    );
+  }
+
+  async listPricingConfigurationHistory(configId: string, limit = 50) {
+    const existing = await prisma.pricingConfiguration.findUnique({ where: { id: configId } });
+    if (!existing) throw AppError.notFound('Pricing configuration not found');
+    return prisma.auditLog.findMany({
+      where: { entityType: 'PricingConfiguration', entityId: configId },
+      orderBy: { createdAt: 'desc' },
+      take: Math.min(200, Math.max(1, limit)),
+      include: {
+        actor: {
+          select: {
+            id: true,
+            phone: true,
+            admin: { select: { firstName: true, lastName: true } },
+          },
+        },
+      },
+    });
   }
 
   async updatePricingConfiguration(
@@ -2050,10 +2816,21 @@ export class AdminService {
       perKmRate?: number;
       perMinuteRate?: number;
       waitingPerMinute?: number;
+      freeWaitingMinutes?: number;
+      bookingFee?: number;
+      nightSurchargePercent?: number;
+      nightStartMinute?: number | null;
+      nightEndMinute?: number | null;
+      airportSurcharge?: number;
+      taxPercent?: number;
       minimumFare?: number;
       cancellationFee?: number;
       commissionPercent?: number;
       isActive?: boolean;
+      cityId?: string | null;
+      zoneId?: string | null;
+      effectiveFrom?: string;
+      effectiveTo?: string | null;
     },
     adminUserId: string,
   ) {
@@ -2063,27 +2840,68 @@ export class AdminService {
     if (patch.commissionPercent != null && (patch.commissionPercent < 0 || patch.commissionPercent > 100)) {
       throw AppError.validation('commissionPercent must be between 0 and 100');
     }
+    if (patch.taxPercent != null && (patch.taxPercent < 0 || patch.taxPercent > 100)) {
+      throw AppError.validation('taxPercent must be between 0 and 100');
+    }
+    if (
+      patch.nightSurchargePercent != null &&
+      (patch.nightSurchargePercent < 0 || patch.nightSurchargePercent > 100)
+    ) {
+      throw AppError.validation('nightSurchargePercent must be between 0 and 100');
+    }
+    this.assertNightWindow(
+      patch.nightStartMinute !== undefined ? patch.nightStartMinute : existing.nightStartMinute,
+      patch.nightEndMinute !== undefined ? patch.nightEndMinute : existing.nightEndMinute,
+    );
 
     const previous = {
       baseFare: Number(existing.baseFare),
       perKmRate: Number(existing.perKmRate),
       perMinuteRate: Number(existing.perMinuteRate),
       waitingPerMinute: Number(existing.waitingPerMinute),
+      freeWaitingMinutes: existing.freeWaitingMinutes,
+      bookingFee: Number(existing.bookingFee),
+      nightSurchargePercent: Number(existing.nightSurchargePercent),
+      airportSurcharge: Number(existing.airportSurcharge),
+      taxPercent: Number(existing.taxPercent),
       minimumFare: Number(existing.minimumFare),
       cancellationFee: Number(existing.cancellationFee),
       commissionPercent: Number(existing.commissionPercent),
       isActive: existing.isActive,
+      version: existing.version,
+      cityId: existing.cityId,
     };
 
-    const data: Prisma.PricingConfigurationUpdateInput = {};
+    const admin = await prisma.admin.findUnique({ where: { userId: adminUserId } });
+    const data: Prisma.PricingConfigurationUpdateInput = {
+      version: { increment: 1 },
+      updatedByAdminId: admin?.id ?? null,
+    };
     if (patch.baseFare != null) data.baseFare = patch.baseFare;
     if (patch.perKmRate != null) data.perKmRate = patch.perKmRate;
     if (patch.perMinuteRate != null) data.perMinuteRate = patch.perMinuteRate;
     if (patch.waitingPerMinute != null) data.waitingPerMinute = patch.waitingPerMinute;
+    if (patch.freeWaitingMinutes != null) data.freeWaitingMinutes = patch.freeWaitingMinutes;
+    if (patch.bookingFee != null) data.bookingFee = patch.bookingFee;
+    if (patch.nightSurchargePercent != null) data.nightSurchargePercent = patch.nightSurchargePercent;
+    if (patch.nightStartMinute !== undefined) data.nightStartMinute = patch.nightStartMinute;
+    if (patch.nightEndMinute !== undefined) data.nightEndMinute = patch.nightEndMinute;
+    if (patch.airportSurcharge != null) data.airportSurcharge = patch.airportSurcharge;
+    if (patch.taxPercent != null) data.taxPercent = patch.taxPercent;
     if (patch.minimumFare != null) data.minimumFare = patch.minimumFare;
     if (patch.cancellationFee != null) data.cancellationFee = patch.cancellationFee;
     if (patch.commissionPercent != null) data.commissionPercent = patch.commissionPercent;
     if (patch.isActive != null) data.isActive = patch.isActive;
+    if (patch.cityId !== undefined) data.cityId = patch.cityId;
+    if (patch.zoneId !== undefined) {
+      data.zone = patch.zoneId
+        ? { connect: { id: patch.zoneId } }
+        : { disconnect: true };
+    }
+    if (patch.effectiveFrom) data.effectiveFrom = new Date(patch.effectiveFrom);
+    if (patch.effectiveTo !== undefined) {
+      data.effectiveTo = patch.effectiveTo ? new Date(patch.effectiveTo) : null;
+    }
 
     const updated = await prisma.$transaction(async (tx) => {
       const next = await tx.pricingConfiguration.update({
@@ -2099,7 +2917,12 @@ export class AdminService {
       await tx.auditLog.create({
         data: {
           actorId: adminUserId,
-          action: 'PRICING_CONFIGURATION_UPDATED',
+          action:
+            patch.isActive === true
+              ? 'PRICING_CONFIGURATION_ACTIVATED'
+              : patch.isActive === false
+                ? 'PRICING_CONFIGURATION_DEACTIVATED'
+                : 'PRICING_CONFIGURATION_UPDATED',
           entityType: 'PricingConfiguration',
           entityId: configId,
           metadata: { previous, next: patch },
@@ -2109,16 +2932,7 @@ export class AdminService {
       return next;
     });
 
-    return {
-      ...updated,
-      baseFare: Number(updated.baseFare),
-      perKmRate: Number(updated.perKmRate),
-      perMinuteRate: Number(updated.perMinuteRate),
-      waitingPerMinute: Number(updated.waitingPerMinute),
-      minimumFare: Number(updated.minimumFare),
-      cancellationFee: Number(updated.cancellationFee),
-      commissionPercent: Number(updated.commissionPercent),
-    };
+    return this.mapPricingConfig(updated);
   }
 
   async listVehicles(query: {
@@ -2146,6 +2960,7 @@ export class AdminService {
       const q = query.q.trim();
       where.OR = [
         { plateNumber: { contains: q, mode: 'insensitive' } },
+        { vehicleNumber: { contains: q, mode: 'insensitive' } },
         { make: { contains: q, mode: 'insensitive' } },
         { model: { contains: q, mode: 'insensitive' } },
         ...( /^[0-9a-f-]{36}$/i.test(q) ? [{ id: q }] : []),
@@ -2154,6 +2969,7 @@ export class AdminService {
             OR: [
               { firstName: { contains: q, mode: 'insensitive' } },
               { lastName: { contains: q, mode: 'insensitive' } },
+              { pilotNumber: { contains: q, mode: 'insensitive' } },
               { user: { phone: { contains: q } } },
             ],
           },
@@ -2169,6 +2985,7 @@ export class AdminService {
           pilot: {
             select: {
               id: true,
+              pilotNumber: true,
               firstName: true,
               lastName: true,
               city: true,
@@ -2204,13 +3021,16 @@ export class AdminService {
   }
 
   async getVehicleDetail(vehicleId: string) {
-    const vehicle = await prisma.vehicle.findUnique({
-      where: { id: vehicleId },
+    const vehicle = await prisma.vehicle.findFirst({
+      where: {
+        OR: [{ id: vehicleId }, { vehicleNumber: vehicleId }],
+      },
       include: {
         category: { select: { id: true, code: true, name: true, capacity: true } },
         pilot: {
           select: {
             id: true,
+            pilotNumber: true,
             firstName: true,
             lastName: true,
             city: true,
@@ -2645,56 +3465,63 @@ export class AdminService {
   }
 
   private async scheduledAttentionCounts(now: Date) {
-    const start = startOfUtcDay(now);
-    const end = endOfUtcDay(start);
-    const [upcoming, today, unassigned, late, dispatching, failed] = await Promise.all([
-      prisma.ride.count({
-        where: {
-          rideType: 'SCHEDULED',
-          scheduledPickupAt: { gte: now },
-          status: { in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED', 'ARRIVED'] },
-        },
-      }),
-      prisma.ride.count({
-        where: {
-          rideType: 'SCHEDULED',
-          scheduledPickupAt: { gte: start, lte: end },
-          status: {
-            in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'],
+    const start = startOfOpsDay(now);
+    const end = new Date(start.getTime() + 24 * 60 * 60 * 1000 - 1);
+    const [all, upcoming, today, unassigned, late, dispatching, failed, cancelled] =
+      await Promise.all([
+        prisma.ride.count({ where: { rideType: 'SCHEDULED' } }),
+        prisma.ride.count({
+          where: {
+            rideType: 'SCHEDULED',
+            scheduledPickupAt: { gte: now },
+            status: {
+              in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED', 'ARRIVED'],
+            },
           },
-        },
-      }),
-      prisma.ride.count({
-        where: {
-          rideType: 'SCHEDULED',
-          pilotId: null,
-          scheduledPickupAt: { gte: now },
-          status: { in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED'] },
-        },
-      }),
-      prisma.ride.count({
-        where: {
-          rideType: 'SCHEDULED',
-          scheduledPickupAt: { lt: now },
-          status: { in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED'] },
-        },
-      }),
-      prisma.ride.count({
-        where: {
-          rideType: 'SCHEDULED',
-          status: { in: ['SEARCHING', 'OFFERED', 'REQUESTED'] },
-          scheduledDispatchAt: { lte: now },
-        },
-      }),
-      prisma.ride.count({
-        where: {
-          rideType: 'SCHEDULED',
-          status: { in: ['NO_PILOT_FOUND', 'EXPIRED'] },
-        },
-      }),
-    ]);
+        }),
+        prisma.ride.count({
+          where: {
+            rideType: 'SCHEDULED',
+            scheduledPickupAt: { gte: start, lte: end },
+          },
+        }),
+        prisma.ride.count({
+          where: {
+            rideType: 'SCHEDULED',
+            pilotId: null,
+            scheduledPickupAt: { gte: now },
+            status: { in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED'] },
+          },
+        }),
+        prisma.ride.count({
+          where: {
+            rideType: 'SCHEDULED',
+            scheduledPickupAt: { lt: now },
+            status: { in: ['SCHEDULED', 'REQUESTED', 'SEARCHING', 'OFFERED', 'ACCEPTED'] },
+          },
+        }),
+        prisma.ride.count({
+          where: {
+            rideType: 'SCHEDULED',
+            status: { in: ['SEARCHING', 'OFFERED', 'REQUESTED'] },
+            scheduledDispatchAt: { lte: now },
+          },
+        }),
+        prisma.ride.count({
+          where: {
+            rideType: 'SCHEDULED',
+            status: { in: ['NO_PILOT_FOUND', 'EXPIRED', 'CANCELLED'] },
+          },
+        }),
+        prisma.ride.count({
+          where: {
+            rideType: 'SCHEDULED',
+            status: 'CANCELLED',
+          },
+        }),
+      ]);
 
-    return { upcoming, today, unassigned, late, dispatching, failed };
+    return { all, upcoming, today, unassigned, late, dispatching, failed, cancelled };
   }
 }
 
@@ -2707,16 +3534,94 @@ function endOfUtcDay(dayStart: Date): Date {
 }
 
 function resolveRange(from?: string, to?: string): { from: Date; to: Date } {
-  if (from && to) {
-    const f = new Date(from);
-    const t = new Date(to);
-    if (Number.isNaN(f.getTime()) || Number.isNaN(t.getTime())) {
-      throw AppError.validation('Invalid from/to date range');
-    }
-    return { from: f, to: t };
+  try {
+    return resolveAnalyticsDateRange(from, to);
+  } catch (err) {
+    throw AppError.validation(
+      err instanceof Error ? err.message : 'Invalid from/to date range',
+    );
   }
-  const start = startOfUtcDay();
-  return { from: start, to: endOfUtcDay(start) };
+}
+
+/** "Today" window in Asia/Kolkata for live operational day buckets. */
+function startOfOpsDay(d = new Date()): Date {
+  return startOfIstDay(todayIstIsoDate(d));
+}
+
+function endOfOpsDay(d = new Date()): Date {
+  return endOfIstDay(todayIstIsoDate(d));
+}
+
+type AdminRideListRow = Prisma.RideGetPayload<{ include: typeof rideListInclude }>;
+
+function mapAdminRideListItem(ride: AdminRideListRow) {
+  const pickupLat = Number(ride.pickupLat);
+  const pickupLng = Number(ride.pickupLng);
+  const resolved = resolveRideCityFromLatLng(pickupLat, pickupLng);
+  return {
+    ...ride,
+    pickupLat,
+    pickupLng,
+    dropLat: Number(ride.dropLat),
+    dropLng: Number(ride.dropLng),
+    estimatedFare: Number(ride.estimatedFare),
+    finalFare: ride.finalFare != null ? Number(ride.finalFare) : null,
+    cityId: resolved?.cityId ?? null,
+    city: resolved?.city ?? null,
+    state: resolved?.state ?? null,
+    payment: ride.payment
+      ? { ...ride.payment, amount: Number(ride.payment.amount) }
+      : ride.payment,
+    commission: ride.commission
+      ? {
+          ...ride.commission,
+          fareAmount: Number(ride.commission.fareAmount),
+          commissionAmount: Number(ride.commission.commissionAmount),
+          pilotPayable: Number(ride.commission.pilotPayable),
+        }
+      : ride.commission,
+  };
+}
+
+function operationalEventSeverity(action: string): 'info' | 'warning' | 'critical' | undefined {
+  if (/_REJECTED|_SUSPENDED|SOS|EMERGENCY/i.test(action)) return 'critical';
+  if (/_PENDING|FAILED/i.test(action)) return 'warning';
+  return 'info';
+}
+
+function operationalEventTitle(action: string, entityType: string): string {
+  const human = action
+    .replace(/_/g, ' ')
+    .toLowerCase()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  return `${entityType}: ${human}`;
+}
+
+async function fetchOperationalEvents(limit: number) {
+  const logs =
+    (await prisma.auditLog.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+      select: {
+        id: true,
+        action: true,
+        entityType: true,
+        entityId: true,
+        metadata: true,
+        createdAt: true,
+      },
+    })) ?? [];
+
+  return logs.map((log) => ({
+    id: log.id,
+    type: log.action,
+    title: operationalEventTitle(log.action, log.entityType),
+    description: log.entityId
+      ? `${log.entityType} ${log.entityId}`
+      : log.entityType,
+    createdAt: log.createdAt.toISOString(),
+    severity: operationalEventSeverity(log.action),
+  }));
 }
 
 async function buildRegistrationSeries(from: Date, to: Date) {

@@ -3,7 +3,11 @@ import { getMapsProvider, type LatLng } from '../../../infrastructure/maps';
 import { prisma } from '../../../config/database';
 import { routeCacheService } from './route-cache.service';
 
-import { assertServiceable, checkServiceability, serviceAreaPolicy } from './serviceability.service';
+import {
+  assertServiceableAsync,
+  checkServiceabilityAsync,
+  serviceAreaPolicy,
+} from './serviceability.service';
 
 function assertLatLng(point: LatLng, label: string): void {
   if (
@@ -141,14 +145,14 @@ export class MapsService {
     return serviceAreaPolicy();
   }
 
-  serviceability(lat: number, lng: number) {
+  async serviceability(lat: number, lng: number) {
     assertLatLng({ lat, lng }, 'point');
-    return checkServiceability(lat, lng);
+    return checkServiceabilityAsync(lat, lng);
   }
 
-  assertPickup(lat: number, lng: number) {
+  async assertPickup(lat: number, lng: number) {
     assertLatLng({ lat, lng }, 'pickup');
-    return assertServiceable(lat, lng, 'Pickup');
+    return assertServiceableAsync(lat, lng, 'Pickup');
   }
 
   async rideRoute(rideId: string, requester: { customerId?: string; pilotId?: string; adminId?: string }) {

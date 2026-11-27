@@ -65,6 +65,13 @@ const envSchema = z.object({
   R2_PUBLIC_BASE_URL: z.string().optional().default(''),
   STORAGE_PROVIDER: z.enum(['development', 'r2']).default('development'),
 
+  /** development = log only (cannot deliver in production); smtp = nodemailer via SMTP_URL. */
+  EMAIL_PROVIDER: z.enum(['development', 'smtp']).default('development'),
+  SMTP_URL: z.string().optional().default(''),
+  EMAIL_FROM: z.string().default('FLYT Admin <no-reply@flyt.local>'),
+  /** Base URL of the Admin web app; invite links are `${ADMIN_APP_URL}/accept-invite?token=...`. */
+  ADMIN_APP_URL: z.string().url().default('http://localhost:3000'),
+
   MATCHING_RADIUS_METERS: z.coerce.number().positive().default(5000),
   /** Optional stepwise expansion when no candidates (capped by MATCH_MAX_RADIUS_METERS). */
   MATCH_RADIUS_EXPANSION_STEP_METERS: z.coerce.number().positive().default(1000),
@@ -95,8 +102,12 @@ const envSchema = z.object({
   LOCATION_FRESH_SECONDS: z.coerce.number().int().positive().default(15),
   /** Degraded but still matchable when LOCATION_MATCH_ALLOW_DEGRADED=true. */
   LOCATION_DEGRADED_SECONDS: z.coerce.number().int().positive().default(30),
-  /** Absolute stale cutoff — pilots older than this are excluded from matching. */
-  LOCATION_STALE_SECONDS: z.coerce.number().int().positive().default(60),
+  /**
+   * Absolute stale cutoff — pilots older than this are excluded from matching.
+   * Must exceed Pilot idle heartbeat (~25–45s) plus network jitter so a single
+   * missed upload does not empty the candidate set (PILOT_GPS_STALE storms).
+   */
+  LOCATION_STALE_SECONDS: z.coerce.number().int().positive().default(120),
   LOCATION_MATCH_ALLOW_DEGRADED: z
     .enum(['true', 'false'])
     .default('true')
@@ -183,6 +194,10 @@ const envSchema = z.object({
   SAFETY_OPERATOR_ASSIGNMENT_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(60),
   /** When true, busy operators enqueue the request as QUEUED instead of FAILED. */
   SAFETY_ASSISTANCE_QUEUE_WHEN_BUSY: z.enum(['true', 'false']).default('true'),
+  /** Wait-time SLA thresholds (seconds) for Live Assistance queue monitoring. */
+  SAFETY_ASSISTANCE_SLA_WARN_SECONDS: z.coerce.number().int().positive().default(30),
+  SAFETY_ASSISTANCE_SLA_ALERT_SECONDS: z.coerce.number().int().positive().default(60),
+  SAFETY_ASSISTANCE_SLA_SUPERVISOR_SECONDS: z.coerce.number().int().positive().default(120),
 
   /** SOS Emergency Response configuration (overridable via sos_config table). */
   SOS_OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(18),
@@ -245,6 +260,9 @@ export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
       parsed.data.GOOGLE_MAPS_SERVER_API_KEY || parsed.data.GOOGLE_MAPS_API_KEY || '';
     if (!mapsKey) {
       throw new Error('GOOGLE_MAPS_SERVER_API_KEY (or GOOGLE_MAPS_API_KEY) is required in production');
+    }
+    if (parsed.data.EMAIL_PROVIDER === 'smtp' && !parsed.data.SMTP_URL) {
+      throw new Error('SMTP_URL is required when EMAIL_PROVIDER=smtp in production');
     }
     if (parsed.data.PAYMENT_PROVIDER === 'razorpay' && !parsed.data.RAZORPAY_KEY_ID) {
       throw new Error('RAZORPAY credentials required when PAYMENT_PROVIDER=razorpay in production');

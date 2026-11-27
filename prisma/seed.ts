@@ -7,16 +7,38 @@ import {
 } from '@prisma/client';
 import { PrismaClient } from '@prisma/client';
 import * as argon2 from 'argon2';
+import {
+  generateCustomerNumber,
+  generatePilotNumber,
+  generateRideNumber,
+  generateVehicleNumber,
+} from '../src/common/utils/crypto';
 
 const prisma = new PrismaClient();
 
 async function main(): Promise<void> {
   console.log('Seeding FLYT development database...');
 
+  const {
+    ADMIN_ROLE_NAMES,
+    ADMIN_ALIAS_ROLE_NAMES,
+    PERMISSION_CODES,
+    ROLE_DESCRIPTIONS,
+    ROLE_PERMISSION_MATRIX,
+    permissionsForRole,
+  } = await import('../src/modules/rbac/permissions');
+
   const roles = [
     { name: 'customer', description: 'Customer role' },
     { name: 'pilot', description: 'Pilot role' },
-    { name: 'admin', description: 'Admin role' },
+    ...ADMIN_ROLE_NAMES.map((name) => ({
+      name,
+      description: ROLE_DESCRIPTIONS[name] ?? name,
+    })),
+    ...ADMIN_ALIAS_ROLE_NAMES.map((name) => ({
+      name,
+      description: ROLE_DESCRIPTIONS[name] ?? name,
+    })),
   ];
 
   for (const role of roles) {
@@ -27,17 +49,7 @@ async function main(): Promise<void> {
     });
   }
 
-  const permissions = [
-    'rides:read',
-    'rides:write',
-    'pilots:read',
-    'pilots:write',
-    'customers:read',
-    'payments:read',
-    'admin:dashboard',
-  ];
-
-  for (const code of permissions) {
+  for (const code of PERMISSION_CODES) {
     await prisma.permission.upsert({
       where: { code },
       create: { code, description: code },
@@ -45,17 +57,40 @@ async function main(): Promise<void> {
     });
   }
 
-  const adminRole = await prisma.role.findUniqueOrThrow({ where: { name: 'admin' } });
-  const allPermissions = await prisma.permission.findMany();
-  for (const permission of allPermissions) {
-    await prisma.rolePermission.upsert({
-      where: {
-        roleId_permissionId: { roleId: adminRole.id, permissionId: permission.id },
-      },
-      create: { roleId: adminRole.id, permissionId: permission.id },
-      update: {},
-    });
+  // Keep legacy dashboard code for older docs/clients
+  await prisma.permission.upsert({
+    where: { code: 'admin:dashboard' },
+    create: { code: 'admin:dashboard', description: 'Legacy dashboard permission' },
+    update: {},
+  });
+
+  const permissionRows = await prisma.permission.findMany();
+  const permissionByCode = new Map(permissionRows.map((p) => [p.code, p]));
+
+  async function linkRolePermissions(roleName: string, codes: readonly string[]) {
+    const role = await prisma.role.findUniqueOrThrow({ where: { name: roleName } });
+    for (const code of codes) {
+      const permission = permissionByCode.get(code);
+      if (!permission) continue;
+      await prisma.rolePermission.upsert({
+        where: {
+          roleId_permissionId: { roleId: role.id, permissionId: permission.id },
+        },
+        create: { roleId: role.id, permissionId: permission.id },
+        update: {},
+      });
+    }
   }
+
+  for (const roleName of ADMIN_ROLE_NAMES) {
+    await linkRolePermissions(roleName, ROLE_PERMISSION_MATRIX[roleName]);
+  }
+  for (const alias of ADMIN_ALIAS_ROLE_NAMES) {
+    await linkRolePermissions(alias, permissionsForRole(alias));
+  }
+
+  const adminRole = await prisma.role.findUniqueOrThrow({ where: { name: 'admin' } });
+  const superAdminRole = await prisma.role.findUniqueOrThrow({ where: { name: 'super_admin' } });
 
   // Ledger accounts
   const accounts = [
@@ -297,38 +332,45 @@ async function main(): Promise<void> {
     },
   });
 
-  // Live H3 demand heatmap — city defaults (resolution 8). Separate from surge pricing.
-  for (const cityId of ['hyderabad', 'kolkata'] as const) {
-    const existingHeatmap = await prisma.heatmapConfiguration.findFirst({
-      where: { cityId, zoneId: null, categoryId: null },
+  // Live H3 demand heatmap. Global row is the default. City rows start empty so they inherit it.
+  const globalHeatmap = await prisma.heatmapConfiguration.findUnique({ where: { scopeKey: 'global' } });
+  if (!globalHeatmap) {
+    await prisma.heatmapConfiguration.create({
+      data: {
+        scope: 'GLOBAL',
+        scopeKey: 'global',
+        resolution: 8,
+        demandWindowSeconds: 300,
+        pilotFreshnessSeconds: 60,
+        greenThreshold: 0.5,
+        yellowThreshold: 1.5,
+        orangeThreshold: 3.0,
+        redThreshold: 5.0,
+        zeroSupplyIntensity: 'RED',
+        emaAlpha: 0.35,
+        hysteresisMargin: 0.25,
+        broadcastIntervalMs: 5000,
+        snapshotIntervalSeconds: 60,
+        enabled: true,
+        version: 1,
+      },
     });
-    if (!existingHeatmap) {
-      await prisma.heatmapConfiguration.create({
-        data: {
-          cityId,
-          zoneId: null,
-          categoryId: null,
-          resolution: 8,
-          demandWindowSeconds: 300,
-          pilotFreshnessSeconds: 60,
-          greenThreshold: 0.5,
-          yellowThreshold: 1.5,
-          orangeThreshold: 3.0,
-          redThreshold: 5.0,
-          zeroSupplyIntensity: 'RED',
-          emaAlpha: 0.35,
-          hysteresisMargin: 0.25,
-          broadcastIntervalMs: 5000,
-          snapshotIntervalSeconds: 60,
-          enabled: true,
-        },
-      });
-    } else {
-      await prisma.heatmapConfiguration.update({
-        where: { id: existingHeatmap.id },
-        data: { enabled: true, resolution: 8 },
-      });
-    }
+  }
+
+  for (const cityId of ['hyderabad', 'kolkata'] as const) {
+    const scopeKey = `city:${cityId}`;
+    await prisma.heatmapConfiguration.upsert({
+      where: { scopeKey },
+      create: {
+        scope: 'CITY',
+        scopeKey,
+        cityId,
+        zoneId: null,
+        categoryId: null,
+        version: 1,
+      },
+      update: {},
+    });
   }
 
   // Rate Engine tariffs (INR) — commission 20%. Idempotent upsert by category.
@@ -537,7 +579,9 @@ async function main(): Promise<void> {
       email: 'admin@flyt.local',
       passwordHash: adminPassword,
       userType: UserType.ADMIN,
-      roles: { create: { roleId: adminRole.id } },
+      roles: {
+        create: [{ roleId: adminRole.id }, { roleId: superAdminRole.id }],
+      },
       admin: { create: { firstName: 'Flyt', lastName: 'Admin' } },
     },
     update: {
@@ -546,10 +590,39 @@ async function main(): Promise<void> {
     },
   });
 
-  // Ensure admin role link
+  // Ensure legacy admin + canonical super_admin role links
   await prisma.userRole.upsert({
     where: { userId_roleId: { userId: adminUser.id, roleId: adminRole.id } },
     create: { userId: adminUser.id, roleId: adminRole.id },
+    update: {},
+  });
+  await prisma.userRole.upsert({
+    where: { userId_roleId: { userId: adminUser.id, roleId: superAdminRole.id } },
+    create: { userId: adminUser.id, roleId: superAdminRole.id },
+    update: {},
+  });
+
+  await prisma.systemConfiguration.upsert({
+    where: { key: 'platform_general_settings' },
+    create: {
+      key: 'platform_general_settings',
+      description: 'Platform general settings (Admin → Settings)',
+      value: {
+        platformName: 'FLYT',
+        supportEmail: 'support@flyt.local',
+        supportPhone: '',
+        defaultTimezone: 'Asia/Kolkata',
+        defaultCountry: 'IN',
+        defaultCurrency: 'INR',
+        maintenanceMode: false,
+        customerSupportAvailability: {
+          is24x7: false,
+          startTime: '08:00',
+          endTime: '22:00',
+          days: [0, 1, 2, 3, 4, 5, 6],
+        },
+      },
+    },
     update: {},
   });
 
@@ -558,14 +631,28 @@ async function main(): Promise<void> {
     where: { userId: adminUser.id },
     create: {
       userId: adminUser.id,
+      operatorCode: 'OP-SEED01',
       displayName: 'FLYT Safety Desk',
       phone: '+919999000001',
+      email: 'safety@flyt.local',
+      city: 'Bengaluru',
+      department: 'Safety Desk',
+      roleTitle: 'Safety Operator',
+      shift: 'FLEXIBLE',
+      canHandleAssistance: true,
+      maxConcurrentSessions: 1,
       isAvailable: true,
       operatorStatus: 'AVAILABLE',
     },
     update: {
       displayName: 'FLYT Safety Desk',
       phone: '+919999000001',
+      email: 'safety@flyt.local',
+      city: 'Bengaluru',
+      department: 'Safety Desk',
+      roleTitle: 'Safety Operator',
+      shift: 'FLEXIBLE',
+      canHandleAssistance: true,
       isAvailable: true,
       operatorStatus: 'AVAILABLE',
     },
@@ -580,6 +667,7 @@ async function main(): Promise<void> {
       roles: { create: { roleId: customerRole.id } },
       customer: {
         create: {
+          customerNumber: generateCustomerNumber(),
           firstName: 'Asha',
           lastName: 'Sharma',
           gender: Gender.FEMALE,
@@ -602,6 +690,7 @@ async function main(): Promise<void> {
       roles: { create: { roleId: customerRole.id } },
       customer: {
         create: {
+          customerNumber: generateCustomerNumber(),
           firstName: 'Lakshmi',
           lastName: 'Iyer',
           gender: Gender.FEMALE,
@@ -663,7 +752,7 @@ async function main(): Promise<void> {
   });
 
   // Dev She Mode test pilot — Anjali Arora (also via scripts/dev-seed-she-pilot-anjali.ts)
-  await ensureSeedPilot({
+  const anjaliPilot = await ensureSeedPilot({
     phone: '+918697903851',
     roleId: pilotRole.id,
     firstName: 'Anjali',
@@ -683,14 +772,134 @@ async function main(): Promise<void> {
     },
   });
 
+  // Device-test accounts that lived in the previous local DB.
+  const kanganCustomer = await ensureSeedCustomer({
+    phone: '+918240890242',
+    roleId: customerRole.id,
+    firstName: 'Kangan',
+    lastName: 'Shaw',
+    gender: Gender.FEMALE,
+    experience: ExperienceMode.SHE,
+    sheEnabled: true,
+  });
+
+  const devicePilot7980 = await ensureSeedPilot({
+    phone: '+917980405456',
+    roleId: pilotRole.id,
+    firstName: 'Amit',
+    lastName: 'Singh',
+    gender: Gender.MALE,
+    sheEligible: false,
+    city: 'Hyderabad',
+    ratingAvg: 4.7,
+    verificationNotes: 'Dev auto-approve for device testing (7980405456)',
+    vehicle: {
+      categoryId: cabCategory.id,
+      make: 'Hyundai',
+      model: 'i20',
+      color: 'Silver',
+      year: 2021,
+      plateNumber: 'TS09AB7980',
+    },
+  });
+
+  const devicePilot9780 = await ensureSeedPilot({
+    phone: '+919780405456',
+    roleId: pilotRole.id,
+    firstName: 'Test',
+    lastName: 'Pilot',
+    gender: Gender.MALE,
+    sheEligible: false,
+    city: 'Hyderabad',
+    ratingAvg: 4.6,
+    verificationNotes: 'Dev auto-approve for Phase 6 device testing',
+    vehicle: {
+      categoryId: cabCategory.id,
+      make: 'Maruti Suzuki',
+      model: 'Swift',
+      color: 'White',
+      year: 2021,
+      plateNumber: 'TS09TP5456',
+    },
+  });
+
+  const hydZone = await prisma.serviceZone.findUnique({ where: { code: 'HYD_CENTRAL' } });
+  const [anjaliVehicle, vehicle7980, vehicle9780] = await Promise.all([
+    primaryVehicle(anjaliPilot.pilotId),
+    primaryVehicle(devicePilot7980.pilotId),
+    primaryVehicle(devicePilot9780.pilotId),
+  ]);
+
+  if (hydZone && anjaliVehicle && vehicle7980 && vehicle9780) {
+    const now = Date.now();
+    await ensureSeedCompletedRide({
+      idempotencyKey: 'seed-history-8240890242-7980',
+      customerId: kanganCustomer.customerId,
+      pilotId: devicePilot7980.pilotId,
+      vehicleId: vehicle7980.id,
+      serviceCategoryId: cabService.id,
+      zoneId: hydZone.id,
+      mode: ExperienceMode.STANDARD,
+      pickupAddress: 'Banjara Hills, Hyderabad',
+      dropAddress: 'HITEC City, Hyderabad',
+      pickup: { lat: 17.4156, lng: 78.4347 },
+      drop: { lat: 17.4435, lng: 78.3772 },
+      distanceKm: 9.4,
+      durationMinutes: 28,
+      fare: 248,
+      completedAt: new Date(now - 26 * 60 * 60 * 1000),
+    });
+    await ensureSeedCompletedRide({
+      idempotencyKey: 'seed-history-8240890242-9780',
+      customerId: kanganCustomer.customerId,
+      pilotId: devicePilot9780.pilotId,
+      vehicleId: vehicle9780.id,
+      serviceCategoryId: cabService.id,
+      zoneId: hydZone.id,
+      mode: ExperienceMode.STANDARD,
+      pickupAddress: 'Gachibowli, Hyderabad',
+      dropAddress: 'Rajiv Gandhi International Airport',
+      pickup: { lat: 17.4401, lng: 78.3489 },
+      drop: { lat: 17.2403, lng: 78.4294 },
+      distanceKm: 28.6,
+      durationMinutes: 46,
+      fare: 612,
+      completedAt: new Date(now - 3 * 24 * 60 * 60 * 1000),
+    });
+    await ensureSeedCompletedRide({
+      idempotencyKey: 'seed-history-8240890242-anjali',
+      customerId: kanganCustomer.customerId,
+      pilotId: anjaliPilot.pilotId,
+      vehicleId: anjaliVehicle.id,
+      serviceCategoryId: cabService.id,
+      zoneId: hydZone.id,
+      mode: ExperienceMode.SHE,
+      pickupAddress: 'Film Nagar, Hyderabad',
+      dropAddress: 'Jubilee Hills, Hyderabad',
+      pickup: { lat: 17.416, lng: 78.41 },
+      drop: { lat: 17.4239, lng: 78.407 },
+      distanceKm: 4.2,
+      durationMinutes: 16,
+      fare: 186,
+      completedAt: new Date(now - 7 * 24 * 60 * 60 * 1000),
+    });
+  }
+
+  await prisma.refreshToken.updateMany({
+    where: { revokedAt: null, user: { userType: UserType.PILOT } },
+    data: { revokedAt: new Date() },
+  });
+
   console.log('Seed complete.');
   console.log('--- Development accounts ---');
   console.log('Admin login:  admin@flyt.local / Admin@Flyt2026!');
   console.log('Customer OTP phone: +919876543210 (use POST /auth/send-otp)');
   console.log('She+Silver customer: +919876543211');
+  console.log('Device customer: +918240890242');
   console.log('Pilot OTP phone: +919800011122');
   console.log('She Pilot OTP phone: +919800011133');
   console.log('She Pilot (Anjali) OTP phone: +918697903851');
+  console.log('Approved device pilots: +917980405456, +919780405456');
   console.log(`Admin user id: ${adminUser.id}`);
   console.log(`Customer user id: ${customerUser.id}`);
   console.log(`Pilot user id: ${pilotUser.id}`);
@@ -715,7 +924,7 @@ async function ensureSeedPilot(input: {
     plateNumber: string;
     year?: number;
   };
-}): Promise<{ id: string }> {
+}): Promise<{ id: string; pilotId: string }> {
   const user = await prisma.user.upsert({
     where: { phone: input.phone },
     create: {
@@ -745,6 +954,7 @@ async function ensureSeedPilot(input: {
     (await prisma.pilot.create({
       data: {
         userId: user.id,
+        pilotNumber: generatePilotNumber(),
         firstName: input.firstName,
         lastName: input.lastName,
         gender: input.gender,
@@ -794,6 +1004,7 @@ async function ensureSeedPilot(input: {
     where: { plateNumber: input.vehicle.plateNumber },
     create: {
       pilotId: pilot.id,
+      vehicleNumber: generateVehicleNumber(),
       categoryId: input.vehicle.categoryId,
       make: input.vehicle.make,
       model: input.vehicle.model,
@@ -825,7 +1036,169 @@ async function ensureSeedPilot(input: {
     data: { isPrimary: false },
   });
 
-  return { id: user.id };
+  return { id: user.id, pilotId: pilot.id };
+}
+
+async function ensureSeedCustomer(input: {
+  phone: string;
+  roleId: string;
+  firstName: string;
+  lastName: string;
+  gender: Gender;
+  experience: ExperienceMode;
+  sheEnabled?: boolean;
+}): Promise<{ userId: string; customerId: string }> {
+  const user = await prisma.user.upsert({
+    where: { phone: input.phone },
+    create: {
+      phone: input.phone,
+      userType: UserType.CUSTOMER,
+      status: 'ACTIVE',
+      roles: { create: { roleId: input.roleId } },
+    },
+    update: {
+      userType: UserType.CUSTOMER,
+      status: 'ACTIVE',
+    },
+    include: {
+      customer: true,
+      roles: { where: { roleId: input.roleId } },
+    },
+  });
+
+  if (user.roles.length === 0) {
+    await prisma.userRole.create({
+      data: { userId: user.id, roleId: input.roleId },
+    });
+  }
+
+  const customer =
+    user.customer ??
+    (await prisma.customer.create({
+      data: {
+        userId: user.id,
+        customerNumber: generateCustomerNumber(),
+        firstName: input.firstName,
+        lastName: input.lastName,
+        gender: input.gender,
+        experience: input.experience,
+      },
+    }));
+
+  await prisma.customer.update({
+    where: { id: customer.id },
+    data: {
+      firstName: input.firstName,
+      lastName: input.lastName,
+      gender: input.gender,
+      experience: input.experience,
+    },
+  });
+
+  await prisma.customerModeSetting.upsert({
+    where: { customerId: customer.id },
+    create: {
+      customerId: customer.id,
+      preferredMode: input.experience,
+      sheEnabled: Boolean(input.sheEnabled),
+    },
+    update: {
+      preferredMode: input.experience,
+      sheEnabled: Boolean(input.sheEnabled),
+    },
+  });
+
+  return { userId: user.id, customerId: customer.id };
+}
+
+async function primaryVehicle(pilotId: string) {
+  return (
+    (await prisma.vehicle.findFirst({ where: { pilotId, isPrimary: true } })) ??
+    (await prisma.vehicle.findFirst({ where: { pilotId } }))
+  );
+}
+
+async function ensureSeedCompletedRide(input: {
+  idempotencyKey: string;
+  customerId: string;
+  pilotId: string;
+  vehicleId: string;
+  serviceCategoryId: string;
+  zoneId: string;
+  mode: ExperienceMode;
+  pickupAddress: string;
+  dropAddress: string;
+  pickup: { lat: number; lng: number };
+  drop: { lat: number; lng: number };
+  distanceKm: number;
+  durationMinutes: number;
+  fare: number;
+  completedAt: Date;
+}): Promise<void> {
+  const existing = await prisma.ride.findUnique({
+    where: { idempotencyKey: input.idempotencyKey },
+  });
+  if (existing) return;
+
+  const startedAt = new Date(input.completedAt.getTime() - input.durationMinutes * 60_000);
+  const acceptedAt = new Date(startedAt.getTime() - 8 * 60_000);
+  const arrivedAt = new Date(startedAt.getTime() - 2 * 60_000);
+  const requestedAt = new Date(acceptedAt.getTime() - 5 * 60_000);
+  const commissionAmount = Math.round(input.fare * 0.2 * 100) / 100;
+  const pilotPayable = Math.round((input.fare - commissionAmount) * 100) / 100;
+
+  const ride = await prisma.ride.create({
+    data: {
+      rideNumber: generateRideNumber(),
+      customerId: input.customerId,
+      pilotId: input.pilotId,
+      vehicleId: input.vehicleId,
+      serviceCategoryId: input.serviceCategoryId,
+      zoneId: input.zoneId,
+      status: 'COMPLETED',
+      rideType: 'IMMEDIATE',
+      mode: input.mode,
+      pickupAddress: input.pickupAddress,
+      dropAddress: input.dropAddress,
+      pickupLat: input.pickup.lat,
+      pickupLng: input.pickup.lng,
+      dropLat: input.drop.lat,
+      dropLng: input.drop.lng,
+      distanceKm: input.distanceKm,
+      durationMinutes: input.durationMinutes,
+      estimatedFare: input.fare,
+      finalFare: input.fare,
+      paymentMethod: 'CASH',
+      requestedAt,
+      acceptedAt,
+      arrivedAt,
+      startedAt,
+      completedAt: input.completedAt,
+      createdAt: requestedAt,
+      idempotencyKey: input.idempotencyKey,
+    },
+  });
+
+  await prisma.commission.create({
+    data: {
+      rideId: ride.id,
+      fareAmount: input.fare,
+      commissionPercent: 20,
+      commissionAmount,
+      pilotPayable,
+    },
+  });
+
+  await prisma.payment.create({
+    data: {
+      rideId: ride.id,
+      customerId: input.customerId,
+      method: 'CASH',
+      status: 'CAPTURED',
+      amount: input.fare,
+      paidAt: input.completedAt,
+    },
+  });
 }
 
 main()

@@ -110,60 +110,92 @@ export class HeatmapCacheService {
     return this.redis().scard(HEATMAP_KEYS.demandSet(resolution, categoryId, h3CellId));
   }
 
+  /**
+   * Place a Pilot into one or more service-category supply sets for an H3 cell.
+   * Clears any previous cell/category membership first (supports CAB umbrella).
+   */
   async addSupplyPilot(
     resolution: number,
-    categoryId: string,
+    categoryId: string | string[],
     h3CellId: string,
     pilotId: string,
     ttlSeconds: number,
   ): Promise<void> {
+    const categoryIds = Array.isArray(categoryId) ? categoryId : [categoryId];
+    const uniqueCategories = [...new Set(categoryIds.filter(Boolean))];
+    if (!uniqueCategories.length) return;
+
     const prevRaw = await this.redis().get(HEATMAP_KEYS.pilotCell(pilotId));
     if (prevRaw) {
       const prev = JSON.parse(prevRaw) as {
         resolution: number;
-        categoryId: string;
+        categoryId?: string;
+        categoryIds?: string[];
         h3CellId: string;
       };
-      if (
-        prev.h3CellId !== h3CellId ||
-        prev.categoryId !== categoryId ||
-        prev.resolution !== resolution
-      ) {
-        await this.redis().srem(
-          HEATMAP_KEYS.supplySet(prev.resolution, prev.categoryId, prev.h3CellId),
-          pilotId,
-        );
+      const prevCategories =
+        prev.categoryIds?.length ? prev.categoryIds : prev.categoryId ? [prev.categoryId] : [];
+      for (const prevCat of prevCategories) {
+        const sameCell =
+          prev.h3CellId === h3CellId &&
+          prev.resolution === resolution &&
+          uniqueCategories.includes(prevCat);
+        if (!sameCell) {
+          await this.redis().srem(
+            HEATMAP_KEYS.supplySet(prev.resolution, prevCat, prev.h3CellId),
+            pilotId,
+          );
+        }
       }
     }
 
-    const key = HEATMAP_KEYS.supplySet(resolution, categoryId, h3CellId);
-    await this.redis().sadd(key, pilotId);
-    await this.redis().expire(key, Math.max(30, ttlSeconds));
+    const ttl = Math.max(30, ttlSeconds);
+    for (const cat of uniqueCategories) {
+      const key = HEATMAP_KEYS.supplySet(resolution, cat, h3CellId);
+      await this.redis().sadd(key, pilotId);
+      await this.redis().expire(key, ttl);
+    }
     await this.redis().setex(
       HEATMAP_KEYS.pilotCell(pilotId),
-      Math.max(30, ttlSeconds),
-      JSON.stringify({ resolution, categoryId, h3CellId }),
+      ttl,
+      JSON.stringify({
+        resolution,
+        categoryId: uniqueCategories[0],
+        categoryIds: uniqueCategories,
+        h3CellId,
+      }),
     );
   }
 
   async removeSupplyPilot(pilotId: string): Promise<{
     resolution: number;
     categoryId: string;
+    categoryIds: string[];
     h3CellId: string;
   } | null> {
     const raw = await this.redis().get(HEATMAP_KEYS.pilotCell(pilotId));
     if (!raw) return null;
     const loc = JSON.parse(raw) as {
       resolution: number;
-      categoryId: string;
+      categoryId?: string;
+      categoryIds?: string[];
       h3CellId: string;
     };
-    await this.redis().srem(
-      HEATMAP_KEYS.supplySet(loc.resolution, loc.categoryId, loc.h3CellId),
-      pilotId,
-    );
+    const categoryIds =
+      loc.categoryIds?.length ? loc.categoryIds : loc.categoryId ? [loc.categoryId] : [];
+    for (const cat of categoryIds) {
+      await this.redis().srem(
+        HEATMAP_KEYS.supplySet(loc.resolution, cat, loc.h3CellId),
+        pilotId,
+      );
+    }
     await this.redis().del(HEATMAP_KEYS.pilotCell(pilotId));
-    return loc;
+    return {
+      resolution: loc.resolution,
+      categoryId: categoryIds[0] ?? loc.categoryId ?? '',
+      categoryIds,
+      h3CellId: loc.h3CellId,
+    };
   }
 
   async supplyCount(

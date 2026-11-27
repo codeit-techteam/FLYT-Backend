@@ -1,9 +1,11 @@
 import { AvailabilityStatus, PilotStatus } from '@prisma/client';
 import { prisma } from '../../../config/database';
 import { logger } from '../../../config/logger';
-import { getHeatmapConfig } from '../heatmap.config';
+import { getHeatmapConfig, widestHeatmapWindow } from '../heatmap.config';
 import { resolveCityIdFromLatLng } from '../../geo/cities';
 import { HEATMAP_DEFAULT_CITY_ID } from '../heatmap.constants';
+import { resolveServiceCategoryIdsForVehicle } from '../heatmap-category.util';
+import { resolveZoneIdForPoint } from '../heatmap-zone.util';
 import { h3Service } from './h3.service';
 import { heatmapCacheService } from './heatmap-cache.service';
 import { heatmapAggregationService } from './heatmap-aggregation.service';
@@ -11,7 +13,9 @@ import { heatmapAggregationService } from './heatmap-aggregation.service';
 export class HeatmapSupplyService {
   /**
    * Update Pilot H3 cell membership for supply aggregation.
-   * Only ONLINE + ACTIVE + fresh GPS + no active ride counts as supply.
+   * Eligible supply mirrors dispatch hard-filters where practical:
+   * ACTIVE + ONLINE + fresh GPS + no active ride + no pending offer +
+   * mapped to ServiceCategory IDs (same Redis key namespace as demand).
    */
   async onPilotLocationUpdate(input: {
     pilotId: string;
@@ -24,8 +28,7 @@ export class HeatmapSupplyService {
       input.cityId ??
       resolveCityIdFromLatLng(input.latitude, input.longitude) ??
       HEATMAP_DEFAULT_CITY_ID;
-    const config = await getHeatmapConfig({ cityId });
-    if (!config.enabled) return;
+    const zoneId = await resolveZoneIdForPoint(cityId, input.latitude, input.longitude);
 
     const pilot = await prisma.pilot.findUnique({
       where: { id: input.pilotId },
@@ -41,8 +44,25 @@ export class HeatmapSupplyService {
 
     if (!pilot) return;
 
-    const categoryId = pilot.vehicles[0]?.categoryId;
-    if (!categoryId) {
+    const vehicleCategoryId = pilot.vehicles[0]?.categoryId;
+    if (!vehicleCategoryId) {
+      await this.removePilot(input.pilotId, cityId);
+      return;
+    }
+
+    const serviceCategoryIds = await resolveServiceCategoryIdsForVehicle(vehicleCategoryId);
+    if (!serviceCategoryIds.length) {
+      await this.removePilot(input.pilotId, cityId);
+      return;
+    }
+
+    const primaryCategoryId = serviceCategoryIds[0]!;
+    const config = await getHeatmapConfig({
+      cityId,
+      zoneId,
+      categoryId: primaryCategoryId,
+    });
+    if (!config.enabled) {
       await this.removePilot(input.pilotId, cityId);
       return;
     }
@@ -50,20 +70,34 @@ export class HeatmapSupplyService {
     const recordedAt = input.recordedAt ?? new Date();
     const freshnessMs = config.pilotFreshnessSeconds * 1000;
     const fresh = Date.now() - recordedAt.getTime() <= freshnessMs;
+    if (!fresh) {
+      await heatmapCacheService.incrMetric('stale_gps');
+    }
 
-    const onActiveRide = await prisma.ride.findFirst({
-      where: {
-        pilotId: input.pilotId,
-        status: { in: ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'] },
-      },
-      select: { id: true },
-    });
+    const [onActiveRide, pendingOffer] = await Promise.all([
+      prisma.ride.findFirst({
+        where: {
+          pilotId: input.pilotId,
+          status: { in: ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'] },
+        },
+        select: { id: true },
+      }),
+      prisma.rideOffer.findFirst({
+        where: {
+          pilotId: input.pilotId,
+          status: 'PENDING',
+          expiresAt: { gt: new Date() },
+        },
+        select: { id: true },
+      }),
+    ]);
 
     const eligible =
       pilot.status === PilotStatus.ACTIVE &&
       pilot.availability?.status === AvailabilityStatus.ONLINE &&
       fresh &&
-      !onActiveRide;
+      !onActiveRide &&
+      !pendingOffer;
 
     const h3CellId = h3Service.latLngToCell(
       input.latitude,
@@ -77,7 +111,7 @@ export class HeatmapSupplyService {
         pilotId: input.pilotId,
         h3CellId,
         resolution: config.resolution,
-        categoryId,
+        categoryId: primaryCategoryId,
         cityId,
         availabilityStatus: pilot.availability?.status ?? 'OFFLINE',
         locationTimestamp: recordedAt,
@@ -86,7 +120,7 @@ export class HeatmapSupplyService {
       update: {
         h3CellId,
         resolution: config.resolution,
-        categoryId,
+        categoryId: primaryCategoryId,
         cityId,
         availabilityStatus: pilot.availability?.status ?? 'OFFLINE',
         locationTimestamp: recordedAt,
@@ -99,7 +133,7 @@ export class HeatmapSupplyService {
     if (eligible) {
       await heatmapCacheService.addSupplyPilot(
         config.resolution,
-        categoryId,
+        serviceCategoryIds,
         h3CellId,
         input.pilotId,
         ttl,
@@ -108,17 +142,21 @@ export class HeatmapSupplyService {
       await heatmapCacheService.removeSupplyPilot(input.pilotId);
     }
 
-    await heatmapCacheService.markCityDirty(cityId, h3CellId, categoryId);
+    for (const categoryId of serviceCategoryIds) {
+      await heatmapCacheService.markCityDirty(cityId, h3CellId, categoryId);
+    }
     await heatmapCacheService.incrMetric('gps_events');
 
-    void heatmapAggregationService
-      .recalculateCell({
-        cityId,
-        categoryId,
-        h3CellId,
-        resolution: config.resolution,
-      })
-      .catch((err) => logger.warn({ err }, 'Heatmap supply recalculation failed'));
+    for (const categoryId of serviceCategoryIds) {
+      void heatmapAggregationService
+        .recalculateCell({
+          cityId,
+          categoryId,
+          h3CellId,
+          resolution: config.resolution,
+        })
+        .catch((err) => logger.warn({ err, categoryId }, 'Heatmap supply recalculation failed'));
+    }
   }
 
   async onPilotAvailabilityChange(input: {
@@ -158,22 +196,30 @@ export class HeatmapSupplyService {
       data: { isEligibleSupply: false, availabilityStatus: 'OFFLINE' },
     });
     if (removed) {
-      await heatmapCacheService.markCityDirty(cityId, removed.h3CellId, removed.categoryId);
-      void heatmapAggregationService
-        .recalculateCell({
-          cityId,
-          categoryId: removed.categoryId,
-          h3CellId: removed.h3CellId,
-          resolution: removed.resolution,
-        })
-        .catch(() => undefined);
+      const categories = removed.categoryIds?.length
+        ? removed.categoryIds
+        : removed.categoryId
+          ? [removed.categoryId]
+          : [];
+      for (const categoryId of categories) {
+        if (!categoryId) continue;
+        await heatmapCacheService.markCityDirty(cityId, removed.h3CellId, categoryId);
+        void heatmapAggregationService
+          .recalculateCell({
+            cityId,
+            categoryId,
+            h3CellId: removed.h3CellId,
+            resolution: removed.resolution,
+          })
+          .catch(() => undefined);
+      }
     }
   }
 
   /** Rebuild eligible supply from PostGIS-backed pilot_locations. */
   async rebuildSupplyFromDb(cityId: string): Promise<number> {
-    const config = await getHeatmapConfig({ cityId });
-    const staleBefore = new Date(Date.now() - config.pilotFreshnessSeconds * 1000);
+    const widest = await widestHeatmapWindow(cityId);
+    const staleBefore = new Date(Date.now() - widest.pilotFreshnessSeconds * 1000);
 
     const rows = await prisma.$queryRaw<
       Array<{
@@ -207,6 +253,12 @@ export class HeatmapSupplyService {
           SELECT 1 FROM rides r
           WHERE r.pilot_id = p.id
             AND r.status IN ('ACCEPTED', 'ARRIVED', 'IN_PROGRESS')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM ride_offers ro
+          WHERE ro.pilot_id = p.id
+            AND ro.status = 'PENDING'
+            AND ro.expires_at > NOW()
         )
     `;
 

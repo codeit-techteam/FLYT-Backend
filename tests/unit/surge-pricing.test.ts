@@ -186,6 +186,27 @@ describe('surge eligibility engine', () => {
     expect(result.eligibilityStatus).toBe('EXCLUDED');
     expect(result.zeroSurgeForced).toBe(true);
   });
+
+  it('emergency-disabled policy never applies surge', () => {
+    const policy = { ...basePolicy(), emergencyDisabled: true };
+    const result = surgeEligibilityService.evaluate({
+      demand: demand(20, 1),
+      policy,
+    });
+    expect(result.appliedMultiplier).toBe(1);
+    expect(result.eligibilityStatus).toBe('DISABLED');
+    expect(result.eligibilityReason).toContain('emergency');
+  });
+
+  it('draft unpublished policy never applies surge', () => {
+    const policy = { ...basePolicy(), published: false, enabled: false };
+    const result = surgeEligibilityService.evaluate({
+      demand: demand(20, 1),
+      policy,
+    });
+    expect(result.appliedMultiplier).toBe(1);
+    expect(result.eligibilityStatus).toBe('DISABLED');
+  });
 });
 
 describe('fare calculation with surge (TEST G / J)', () => {

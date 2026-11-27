@@ -42,6 +42,7 @@ export type SocketEvents =
   | 'admin:sos:location'
   | 'admin:sos:responder'
   | 'admin:safety-report:created'
+  | 'admin:safety-report:updated'
   | 'sos:incident'
   | 'sos:location'
   | 'sos:contact'
@@ -58,6 +59,7 @@ export type SocketEvents =
   | 'admin:safety:call'
   | 'admin:safety:pilot'
   | 'admin:safety:ride'
+  | 'admin:safety:operator'
   | 'heatmap:subscribe'
   | 'heatmap:unsubscribe'
   | 'heatmap:initial'
@@ -67,6 +69,7 @@ export type SocketEvents =
   | 'admin:heatmap:subscribe'
   | 'admin:heatmap:update'
   | 'admin:heatmap:configuration:update'
+  | 'heatmap:config.updated'
   | 'pricing:surge:updated'
   | 'pricing:surge:disabled'
   | 'pricing:quote:expired'
@@ -256,7 +259,7 @@ export class SocketGateway {
             ack?.({ ok: false, error: 'Not a pilot' });
             return;
           }
-          const cityId = payload?.cityId ?? 'hyderabad';
+          const cityId = payload?.cityId ?? env().HEATMAP_DEFAULT_CITY_ID;
           if (payload?.categoryId) {
             socket.join(`heatmap:city:${cityId}:category:${payload.categoryId}`);
           } else {
@@ -279,7 +282,7 @@ export class SocketGateway {
         payload: { cityId?: string; categoryId?: string; zoneId?: string },
         ack?: (res: unknown) => void,
       ) => {
-        const cityId = payload?.cityId ?? 'hyderabad';
+        const cityId = payload?.cityId ?? env().HEATMAP_DEFAULT_CITY_ID;
         if (payload?.categoryId) {
           socket.leave(`heatmap:city:${cityId}:category:${payload.categoryId}`);
         } else {
@@ -292,15 +295,18 @@ export class SocketGateway {
 
     socket.on(
       'admin:heatmap:subscribe',
-      (payload: { cityId?: string }, ack?: (res: unknown) => void) => {
+      (payload: { cityId?: string; categoryId?: string }, ack?: (res: unknown) => void) => {
         if (userType !== UserType.ADMIN && !adminId) {
           ack?.({ ok: false, error: 'Forbidden' });
           return;
         }
-        const cityId = payload?.cityId ?? 'hyderabad';
+        const cityId = payload?.cityId ?? env().HEATMAP_DEFAULT_CITY_ID;
         socket.join('admin:heatmap');
         socket.join(`heatmap:city:${cityId}`);
-        ack?.({ ok: true });
+        if (payload?.categoryId) {
+          socket.join(`heatmap:city:${cityId}:category:${payload.categoryId}`);
+        }
+        ack?.({ ok: true, cityId, categoryId: payload?.categoryId ?? null });
       },
     );
 
@@ -323,6 +329,27 @@ export class SocketGateway {
 
     socket.on('disconnect', (reason) => {
       logger.info({ userId, reason }, 'Socket disconnected');
+
+      // Presence: after a grace window, clear ONLINE if this pilot has no remaining sockets.
+      // Avoids Admin ghost-online when the Pilot app is killed without goOffline.
+      if (userType === UserType.PILOT && pilotId) {
+        const graceMs = Math.max(env().LOCATION_STALE_SECONDS, 45) * 1000;
+        setTimeout(() => {
+          void (async () => {
+            try {
+              const remaining = await this.io.in(`pilot:${pilotId}`).fetchSockets();
+              if (remaining.length > 0) return;
+              const { pilotsService } = await import('../modules/pilots/pilots.service');
+              await pilotsService.markOfflineAfterDisconnect(pilotId);
+            } catch (error) {
+              logger.warn(
+                { pilotId, err: error instanceof Error ? error.message : error },
+                'Failed to clear pilot presence after disconnect',
+              );
+            }
+          })();
+        }, graceMs);
+      }
     });
   }
 

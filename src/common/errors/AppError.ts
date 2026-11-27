@@ -10,12 +10,16 @@ export type ErrorCode =
   | 'OTP_EXPIRED'
   | 'OTP_MAX_ATTEMPTS'
   | 'INVALID_STATE_TRANSITION'
+  | 'RIDE_ALREADY_CANCELLED'
   | 'DUPLICATE_ASSIGNMENT'
+  | 'OPERATOR_AT_CAPACITY'
   | 'NO_PILOT_FOUND'
   | 'ELIGIBILITY_DENIED'
   | 'PAYMENT_FAILED'
   | 'OUTSIDE_SERVICE_AREA'
   | 'MAPS_UNAVAILABLE'
+  | 'LAST_SUPER_ADMIN'
+  | 'EMAIL_DELIVERY_FAILED'
   | 'INTERNAL_ERROR';
 
 export class AppError extends Error {
@@ -61,6 +65,11 @@ export class AppError extends Error {
 
   static validation(message: string, details?: unknown): AppError {
     return new AppError(message, 422, 'VALIDATION_ERROR', details);
+  }
+
+  /** 424 (not 5xx) so the message survives production error masking. */
+  static emailDeliveryFailed(message: string, details?: unknown): AppError {
+    return new AppError(message, 424, 'EMAIL_DELIVERY_FAILED', details);
   }
 
   static rateLimited(message = 'Too many requests'): AppError {

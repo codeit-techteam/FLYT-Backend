@@ -258,17 +258,70 @@ export class LocationsService {
       LIMIT ${limit}
     `;
 
-    logger.info(
-      {
-        event: 'PILOT_CANDIDATES_FOUND',
-        count: rows.length,
-        radius,
-        categoryIds,
-        requireSheEligible: requireShe,
-        staleBefore: staleBefore.toISOString(),
-      },
-      'Nearby pilots found via PostGIS',
-    );
+    if (rows.length === 0) {
+      // Diagnostic-only counts — explain empty candidate sets without mutating match rules.
+      const diag = await prisma.$queryRaw<
+        Array<{ online: bigint; fresh: bigint; in_radius: bigint }>
+      >`
+        SELECT
+          COUNT(*) FILTER (
+            WHERE p.status = ${PilotStatus.ACTIVE}::"PilotStatus"
+              AND pa.status = ${AvailabilityStatus.ONLINE}::"AvailabilityStatus"
+          )::bigint AS online,
+          COUNT(*) FILTER (
+            WHERE p.status = ${PilotStatus.ACTIVE}::"PilotStatus"
+              AND pa.status = ${AvailabilityStatus.ONLINE}::"AvailabilityStatus"
+              AND pl.recorded_at >= ${staleBefore}
+          )::bigint AS fresh,
+          COUNT(*) FILTER (
+            WHERE p.status = ${PilotStatus.ACTIVE}::"PilotStatus"
+              AND pa.status = ${AvailabilityStatus.ONLINE}::"AvailabilityStatus"
+              AND pl.recorded_at >= ${staleBefore}
+              AND ST_DWithin(
+                pl.geom,
+                ST_SetSRID(ST_MakePoint(${input.longitude}, ${input.latitude}), 4326)::geography,
+                ${radius}
+              )
+          )::bigint AS in_radius
+        FROM pilots p
+        INNER JOIN pilot_availability pa ON pa.pilot_id = p.id
+        LEFT JOIN pilot_locations pl ON pl.pilot_id = p.id
+      `;
+      const d = diag[0];
+      logger.info(
+        {
+          event: 'NO_ELIGIBLE_PILOTS',
+          reason:
+            Number(d?.online ?? 0) === 0
+              ? 'PILOT_OFFLINE'
+              : Number(d?.fresh ?? 0) === 0
+                ? 'PILOT_GPS_STALE'
+                : Number(d?.in_radius ?? 0) === 0
+                  ? 'OUT_OF_RADIUS'
+                  : 'CATEGORY_OR_BUSY_FILTER',
+          onlinePilots: Number(d?.online ?? 0),
+          freshGpsPilots: Number(d?.fresh ?? 0),
+          inRadiusPilots: Number(d?.in_radius ?? 0),
+          radius,
+          categoryIds,
+          requireSheEligible: requireShe,
+          staleBefore: staleBefore.toISOString(),
+        },
+        'Nearby pilot search returned zero candidates',
+      );
+    } else {
+      logger.info(
+        {
+          event: 'PILOT_CANDIDATES_FOUND',
+          count: rows.length,
+          radius,
+          categoryIds,
+          requireSheEligible: requireShe,
+          staleBefore: staleBefore.toISOString(),
+        },
+        'Nearby pilots found via PostGIS',
+      );
+    }
     return rows;
   }
 

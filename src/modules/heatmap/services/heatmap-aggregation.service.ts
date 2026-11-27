@@ -1,6 +1,6 @@
 import { prisma } from '../../../config/database';
 import { logger } from '../../../config/logger';
-import { getHeatmapConfig } from '../heatmap.config';
+import { getHeatmapConfig, widestHeatmapWindow } from '../heatmap.config';
 import { HEATMAP_DEFAULT_CITY_ID } from '../heatmap.constants';
 import type { HeatmapCellPayload, HeatmapBounds } from '../heatmap.types';
 import { h3Service } from './h3.service';
@@ -106,8 +106,9 @@ export class HeatmapAggregationService {
     let updated = 0;
     for (const cityId of cityIds) {
       const dirty = await heatmapCacheService.consumeDirtyCells(cityId);
-      const config = await getHeatmapConfig({ cityId });
       for (const item of dirty) {
+        const config = await getHeatmapConfig({ cityId, categoryId: item.categoryId });
+        if (!config.enabled) continue;
         await this.recalculateCell({
           cityId,
           categoryId: item.categoryId,
@@ -121,7 +122,7 @@ export class HeatmapAggregationService {
   }
 
   async persistSnapshots(cityId: string): Promise<number> {
-    const config = await getHeatmapConfig({ cityId });
+    const widest = await widestHeatmapWindow(cityId);
     const dirty = await heatmapCacheService.consumeDirtyCells(cityId);
     // Also snapshot recently calculated cells via pilot/demand tables.
     const cells = new Map<string, { categoryId: string; h3CellId: string }>();
@@ -144,7 +145,7 @@ export class HeatmapAggregationService {
       where: {
         cityId,
         isActiveDemand: true,
-        occurredAt: { gte: new Date(Date.now() - config.demandWindowSeconds * 1000) },
+        occurredAt: { gte: new Date(Date.now() - widest.demandWindowSeconds * 1000) },
       },
       select: { categoryId: true, h3CellId: true },
       take: 500,
@@ -156,6 +157,8 @@ export class HeatmapAggregationService {
     let count = 0;
     const now = new Date();
     for (const item of cells.values()) {
+      const config = await getHeatmapConfig({ cityId, categoryId: item.categoryId });
+      if (!config.enabled) continue;
       const cell = await this.recalculateCell({
         cityId,
         categoryId: item.categoryId,
@@ -175,6 +178,9 @@ export class HeatmapAggregationService {
           demandPressure: cell.demandPressure,
           intensity: cell.intensity,
           smoothedPressure: cell.smoothedPressure,
+          configVersion: config.configVersion,
+          demandWindowSeconds: config.demandWindowSeconds,
+          pilotFreshnessSeconds: config.pilotFreshnessSeconds,
           calculatedAt: now,
         },
       });
@@ -189,12 +195,14 @@ export class HeatmapAggregationService {
     cityId: string;
     categoryId: string;
     bounds: HeatmapBounds;
+    zoneId?: string | null;
     resolution?: number;
     includeGeometry?: boolean;
   }): Promise<HeatmapCellPayload[]> {
     const config = await getHeatmapConfig({
       cityId: input.cityId,
       categoryId: input.categoryId,
+      zoneId: input.zoneId,
     });
     const resolution = input.resolution ?? config.resolution;
     const cellIds = h3Service.cellsInBounds(input.bounds, resolution);

@@ -301,10 +301,17 @@ pricingAdminRouter.post(
   async (req, res, next) => {
     try {
       if (!req.user?.adminId) throw AppError.forbidden();
-      sendSuccess(
-        res,
-        await pricingConfigurationService.setEnabled(req.user.adminId, String(req.params.policyId), true),
+      const policy = await pricingConfigurationService.setEnabled(
+        req.user.adminId,
+        String(req.params.policyId),
+        true,
       );
+      getSocketGateway()?.emitToRoom(
+        SURGE_ROOMS.admin(),
+        'admin:pricing:surge:configuration:changed',
+        { policyId: policy.id, action: 'ENABLED' },
+      );
+      sendSuccess(res, policy);
     } catch (error) {
       next(error);
     }
@@ -318,10 +325,17 @@ pricingAdminRouter.post(
   async (req, res, next) => {
     try {
       if (!req.user?.adminId) throw AppError.forbidden();
-      sendSuccess(
-        res,
-        await pricingConfigurationService.setEnabled(req.user.adminId, String(req.params.policyId), false),
+      const policy = await pricingConfigurationService.setEnabled(
+        req.user.adminId,
+        String(req.params.policyId),
+        false,
       );
+      getSocketGateway()?.emitToRoom(
+        SURGE_ROOMS.admin(),
+        'admin:pricing:surge:configuration:changed',
+        { policyId: policy.id, action: 'DISABLED' },
+      );
+      sendSuccess(res, policy);
     } catch (error) {
       next(error);
     }
@@ -335,7 +349,16 @@ pricingAdminRouter.post(
   async (req, res, next) => {
     try {
       if (!req.user?.adminId) throw AppError.forbidden();
-      sendSuccess(res, await pricingConfigurationService.publish(req.user.adminId, String(req.params.policyId)));
+      const policy = await pricingConfigurationService.publish(
+        req.user.adminId,
+        String(req.params.policyId),
+      );
+      getSocketGateway()?.emitToRoom(
+        SURGE_ROOMS.admin(),
+        'admin:pricing:surge:configuration:changed',
+        { policyId: policy.id, action: 'PUBLISHED' },
+      );
+      sendSuccess(res, policy);
     } catch (error) {
       next(error);
     }
@@ -377,16 +400,25 @@ pricingAdminRouter.post(
   '/surge/emergency-disable',
   requireRoles('admin'),
   validateRequest({
-    body: z.object({ reason: z.string().max(500).optional() }),
+    body: z.object({
+      reason: z.string().min(3).max(500),
+      cityId: z.string().min(1).max(64).optional(),
+      zoneId: z.string().uuid().optional(),
+    }),
   }),
   async (req, res, next) => {
     try {
       if (!req.user?.adminId) throw AppError.forbidden();
-      await pricingConfigurationService.emergencyDisable(req.user.adminId, req.body.reason);
+      const scope = await pricingConfigurationService.emergencyDisable(
+        req.user.adminId,
+        req.body.reason,
+        { cityId: req.body.cityId, zoneId: req.body.zoneId },
+      );
       getSocketGateway()?.emitToRoom(SURGE_ROOMS.admin(), 'pricing:surge:disabled', {
-        reason: req.body.reason ?? 'emergency',
+        reason: req.body.reason,
+        ...scope,
       });
-      sendSuccess(res, { emergencyDisabled: true });
+      sendSuccess(res, { emergencyDisabled: true, ...scope });
     } catch (error) {
       next(error);
     }
@@ -396,11 +428,66 @@ pricingAdminRouter.post(
 pricingAdminRouter.post(
   '/surge/emergency-enable',
   requireRoles('admin'),
+  validateRequest({
+    body: z
+      .object({
+        cityId: z.string().min(1).max(64).optional(),
+        zoneId: z.string().uuid().optional(),
+      })
+      .optional(),
+  }),
   async (req, res, next) => {
     try {
       if (!req.user?.adminId) throw AppError.forbidden();
-      await pricingConfigurationService.emergencyEnable(req.user.adminId);
-      sendSuccess(res, { emergencyDisabled: false });
+      const body = (req.body ?? {}) as { cityId?: string; zoneId?: string };
+      const scope = await pricingConfigurationService.emergencyEnable(req.user.adminId, {
+        cityId: body.cityId,
+        zoneId: body.zoneId,
+      });
+      getSocketGateway()?.emitToRoom(
+        SURGE_ROOMS.admin(),
+        'admin:pricing:surge:configuration:changed',
+        { action: 'EMERGENCY_ENABLED', ...scope },
+      );
+      sendSuccess(res, { emergencyDisabled: false, ...scope });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+pricingAdminRouter.get(
+  '/surge/cells',
+  validateRequest({
+    query: z.object({
+      cityId: z.string().min(1).max(64).optional(),
+      limit: z.coerce.number().int().positive().max(500).optional(),
+    }),
+  }),
+  async (req, res, next) => {
+    try {
+      const q = req.query as unknown as { cityId?: string; limit?: number };
+      sendSuccess(res, await surgePricingService.listCells(q.cityId, q.limit ?? 200));
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+pricingAdminRouter.get(
+  '/surge/cells/:cellId',
+  validateRequest({
+    params: z.object({ cellId: z.string().min(1).max(32) }),
+    query: z.object({ cityId: z.string().min(1).max(64).optional() }),
+  }),
+  async (req, res, next) => {
+    try {
+      const detail = await surgePricingService.getCellDetail(
+        String(req.params.cellId),
+        req.query.cityId as string | undefined,
+      );
+      if (!detail) throw AppError.notFound('Surge cell not found');
+      sendSuccess(res, detail);
     } catch (error) {
       next(error);
     }

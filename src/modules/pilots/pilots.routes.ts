@@ -22,6 +22,7 @@ export const pilotsRouter = Router();
 pilotsRouter.use(authenticate, authorize(UserType.PILOT));
 
 pilotsRouter.get('/me', pilotsController.me);
+pilotsRouter.get('/rate-card', pilotsController.rateCard);
 pilotsRouter.patch(
   '/me',
   validateRequest({ body: updatePilotSchema }),

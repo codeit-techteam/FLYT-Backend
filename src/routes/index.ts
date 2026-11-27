@@ -28,6 +28,7 @@ import {
 import { pricingAdminRouter, pricingRouter } from '../modules/pricing/pricing.routes';
 import { mapsRouter } from '../modules/maps/maps.routes';
 import { devicesRouter } from '../modules/devices/devices.routes';
+import { serviceAreasAdminRouter } from '../modules/service-areas/service-areas.routes';
 import { checkDatabaseHealth } from '../config/database';
 import { checkRedisHealth } from '../config/redis';
 import { checkQueueHealth } from '../infrastructure/queues/health';
@@ -73,6 +74,7 @@ apiRouter.use('/rides', tripsRouter);
 apiRouter.use('/payments', paymentsRouter);
 apiRouter.use('/pricing', pricingRouter);
 apiRouter.use('/admin', adminRouter);
+apiRouter.use('/admin/service-areas', serviceAreasAdminRouter);
 apiRouter.use('/admin/safety-assistance', adminSafetyAssistanceRouter);
 apiRouter.use('/admin/safety-operators', adminSafetyOperatorsRouter);
 apiRouter.use('/admin/sos', adminSosRouter);

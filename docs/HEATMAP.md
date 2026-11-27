@@ -60,7 +60,23 @@ Window default: **5 minutes** (`HEATMAP_DEMAND_WINDOW_SECONDS`).
 
 ## Supply rules
 
-Eligible when Pilot is `ACTIVE`, availability `ONLINE`, GPS fresher than threshold (default 60s), has primary active vehicle category, and no conflicting ride (`ACCEPTED`/`ARRIVED`/`IN_PROGRESS`).
+Eligible when Pilot is `ACTIVE`, availability `ONLINE`, GPS fresher than threshold (default 60s), has primary active vehicle, no conflicting ride (`ACCEPTED`/`ARRIVED`/`IN_PROGRESS`), and no pending unexpired `ride_offers`.
+
+Supply Redis keys use **ServiceCategory IDs** (same namespace as demand). A Pilot is indexed into every active ServiceCategory their vehicle can fulfill (exact + CAB umbrella via `compatiblePilotCodesForRequest`).
+
+## Configuration
+
+PostgreSQL `heatmap_configurations` is the source of truth. Redis only stores a generation counter so processes drop a stale in-memory copy.
+
+Inheritance is field-level, most specific non-null value wins:
+
+`code default → global → city → zone → city category → zone category`
+
+Null columns inherit. A disabled effective configuration rejects `/heatmap/initial` for that scope and skips new indexing. HeatMap colour never changes fares or surge pricing.
+
+Admin writes require role `admin`, `super_admin`, `operations`, or `operations_admin`, plus `expectedVersion` so two admins cannot silently overwrite each other. Saves emit `heatmap:config.updated` with scope, ids, and version only.
+
+Snapshots store `resolution`, `config_version`, `demand_window_seconds`, and `pilot_freshness_seconds` from the configuration that produced them. Analytics does not rewrite old snapshots.
 
 ## Formula
 
@@ -91,11 +107,19 @@ EMA + hysteresis prevent flicker.
 | Method | Path |
 |--------|------|
 | GET/POST | `/api/v1/admin/heatmap/configuration` |
+| GET | `/api/v1/admin/heatmap/configuration/effective` |
+| GET | `/api/v1/admin/heatmap/configuration/history` |
+| POST | `/api/v1/admin/heatmap/configuration/reset` |
+| POST | `/api/v1/admin/heatmap/configuration/rollback` |
+| POST | `/api/v1/admin/heatmap/configuration/preview` |
 | PATCH | `/api/v1/admin/heatmap/configuration/:id` |
 | GET | `/api/v1/admin/heatmap/analytics` |
+| GET | `/api/v1/admin/heatmap/pressure-cells?categoryId=&cityId=&zoneId=&sort=` |
 | GET | `/api/v1/admin/heatmap/zones` |
 | GET | `/api/v1/admin/heatmap/health` |
 | POST | `/api/v1/admin/heatmap/recover` |
+
+`GET /heatmap/initial` and `/heatmap/cells` accept optional `zoneId` (filters cells by zone polygon).
 
 ## Socket.IO
 

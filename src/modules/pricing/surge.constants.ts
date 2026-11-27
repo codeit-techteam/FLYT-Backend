@@ -6,6 +6,10 @@ export const SURGE_KEYS = {
     `${SURGE_REDIS_PREFIX}:cell:${resolution}:${categoryId}:${h3CellId}`,
   policyVersion: (cityId: string) => `${SURGE_REDIS_PREFIX}:policy_version:${cityId}`,
   emergencyDisable: () => `${SURGE_REDIS_PREFIX}:emergency_disabled`,
+  emergencyDisableCity: (cityId: string) =>
+    `${SURGE_REDIS_PREFIX}:emergency_disabled:city:${cityId}`,
+  emergencyDisableZone: (zoneId: string) =>
+    `${SURGE_REDIS_PREFIX}:emergency_disabled:zone:${zoneId}`,
   cityDirty: (cityId: string) => `${SURGE_REDIS_PREFIX}:city:${cityId}:dirty`,
 } as const;
 

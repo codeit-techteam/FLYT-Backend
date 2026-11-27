@@ -1,8 +1,9 @@
 import {
   ExperienceMode,
   Gender,
-  RideStatus,
+  Prisma,
   SafetyAssistanceClosedReason,
+  SafetyAssistancePriority,
   SafetyAssistanceStatus,
   SafetyCallStatus,
   SafetyOperatorStatus,
@@ -14,10 +15,17 @@ import { env } from '../../config/env';
 import { getSocketGateway } from '../../config/socket';
 import { getSafetyCallProvider } from '../../infrastructure/voice';
 import { logger } from '../../config/logger';
-import { sessionInclude, toOperatorDto, toSessionDto } from './safety-assistance.mapper';
+import { sessionInclude, toSessionDto } from './safety-assistance.mapper';
+import { operatorWorkforceService } from './operator-workforce';
 import {
   ACTIVE_ASSISTANCE_STATUSES,
   ELIGIBLE_RIDE_STATUSES,
+  HISTORY_ASSISTANCE_STATUSES,
+  PRIORITY_RANK,
+  type SafetyAssistanceEventDto,
+  type SafetyAssistanceStatsDto,
+  type UpsertSafetyOperatorInput,
+  type VoiceProviderHealthDto,
 } from './safety-assistance.types';
 
 export class SafetyAssistanceService {
@@ -71,6 +79,9 @@ export class SafetyAssistanceService {
           customerId,
           pilotId: ride.pilotId,
           status: SafetyAssistanceStatus.REQUESTED,
+          // She Mode HELP is high priority by policy; SOS escalation raises to CRITICAL.
+          priority: SafetyAssistancePriority.HIGH,
+          requestReason: 'SHE_MODE_HELP',
         },
       });
 
@@ -79,7 +90,11 @@ export class SafetyAssistanceService {
           sessionId: created.id,
           eventType: 'REQUESTED',
           actorId: customer.userId,
-          eventMetadata: { rideId, mode: ride.mode },
+          eventMetadata: {
+            rideId,
+            mode: ride.mode,
+            priority: SafetyAssistancePriority.HIGH,
+          },
         },
       });
 
@@ -122,30 +137,47 @@ export class SafetyAssistanceService {
       if (!session || !ACTIVE_ASSISTANCE_STATUSES.includes(session.status)) {
         throw AppError.badRequest('Session is not assignable');
       }
+      if (session.assignedOperatorId) {
+        return session;
+      }
 
-      // Atomic claim: only one available operator without an active session
+      const now = new Date();
+      // Eligible: AVAILABLE + assistance permission + within shift + not at capacity
       const candidates = await tx.safetyOperator.findMany({
         where: {
           isAvailable: true,
           operatorStatus: SafetyOperatorStatus.AVAILABLE,
-          activeSessionId: null,
+          canHandleAssistance: true,
+          OR: [{ shiftStartsAt: null }, { shiftStartsAt: { lte: now } }],
+          AND: [{ OR: [{ shiftEndsAt: null }, { shiftEndsAt: { gte: now } }] }],
         },
         orderBy: { updatedAt: 'asc' },
-        take: 5,
+        take: 15,
       });
 
       for (const candidate of candidates) {
+        const activeCount = await tx.safetyAssistanceSession.count({
+          where: {
+            assignedOperatorId: candidate.id,
+            status: { in: ACTIVE_ASSISTANCE_STATUSES },
+          },
+        });
+        const max = Math.max(1, candidate.maxConcurrentSessions);
+        if (activeCount >= max) continue;
+
+        // Atomic claim: still AVAILABLE and under capacity (activeSessionId free when max=1)
         const claimed = await tx.safetyOperator.updateMany({
           where: {
             id: candidate.id,
             isAvailable: true,
             operatorStatus: SafetyOperatorStatus.AVAILABLE,
-            activeSessionId: null,
+            ...(max <= 1 ? { activeSessionId: null } : {}),
           },
           data: {
             operatorStatus: SafetyOperatorStatus.BUSY,
             isAvailable: false,
             activeSessionId: sessionId,
+            lastActiveAt: now,
           },
         });
 
@@ -156,7 +188,7 @@ export class SafetyAssistanceService {
           data: {
             assignedOperatorId: candidate.id,
             status: SafetyAssistanceStatus.ASSIGNED,
-            assignedAt: new Date(),
+            assignedAt: now,
           },
         });
 
@@ -165,8 +197,19 @@ export class SafetyAssistanceService {
             sessionId,
             eventType: 'ASSIGNED',
             actorId: candidate.userId,
-            eventMetadata: { operatorId: candidate.id },
+            eventMetadata: {
+              operatorId: candidate.id,
+              activeCountBefore: activeCount,
+              maxConcurrentSessions: max,
+            },
           },
+        });
+
+        getSocketGateway()?.emitToAdmin('admin:safety:operator', {
+          operatorId: candidate.id,
+          action: 'assigned',
+          status: SafetyOperatorStatus.BUSY,
+          sessionId,
         });
 
         return updated;
@@ -306,14 +349,66 @@ export class SafetyAssistanceService {
     return toSessionDto(session, { includeSensitive });
   }
 
-  async listSessions(filters?: { status?: SafetyAssistanceStatus; limit?: number }) {
-    const sessions = await prisma.safetyAssistanceSession.findMany({
-      where: filters?.status ? { status: filters.status } : undefined,
-      include: sessionInclude,
-      orderBy: { requestedAt: 'desc' },
-      take: filters?.limit ?? 50,
+  async listSessions(filters?: {
+    status?: SafetyAssistanceStatus;
+    priority?: SafetyAssistancePriority;
+    operatorId?: string;
+    q?: string;
+    activeOnly?: boolean;
+    historyOnly?: boolean;
+    limit?: number;
+    offset?: number;
+  }) {
+    // Keep queue fresh: reclaim stale ASSIGNED sessions that never started a call.
+    await this.sweepStaleAssignments().catch((error) => {
+      logger.warn({ error }, 'Assistance assignment sweep failed');
     });
-    return sessions.map((s) => toSessionDto(s, { includeSensitive: true }));
+
+    const where: Prisma.SafetyAssistanceSessionWhereInput = {};
+    if (filters?.status) {
+      where.status = filters.status;
+    } else if (filters?.activeOnly) {
+      where.status = { in: ACTIVE_ASSISTANCE_STATUSES };
+    } else if (filters?.historyOnly) {
+      where.status = { in: HISTORY_ASSISTANCE_STATUSES };
+    }
+    if (filters?.priority) where.priority = filters.priority;
+    if (filters?.operatorId) where.assignedOperatorId = filters.operatorId;
+
+    if (filters?.q?.trim()) {
+      const q = filters.q.trim();
+      const uuidLike =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(q);
+      where.OR = [
+        ...(uuidLike ? [{ id: q }, { rideId: q }, { assignedOperatorId: q }] : []),
+        { ride: { rideNumber: { contains: q, mode: 'insensitive' } } },
+        { customer: { firstName: { contains: q, mode: 'insensitive' } } },
+        { customer: { lastName: { contains: q, mode: 'insensitive' } } },
+        { customer: { user: { phone: { contains: q } } } },
+        { assignedOperator: { displayName: { contains: q, mode: 'insensitive' } } },
+        { pilot: { firstName: { contains: q, mode: 'insensitive' } } },
+        { pilot: { lastName: { contains: q, mode: 'insensitive' } } },
+      ];
+    }
+
+    const sessions = await prisma.safetyAssistanceSession.findMany({
+      where,
+      include: sessionInclude,
+      orderBy: [{ requestedAt: 'desc' }],
+      take: filters?.limit ?? 50,
+      skip: filters?.offset ?? 0,
+    });
+
+    const mapped = sessions.map((s) => toSessionDto(s, { includeSensitive: true }));
+    // Priority-first for active queue; history stays newest-first.
+    if (filters?.activeOnly || (!filters?.historyOnly && !filters?.status)) {
+      mapped.sort((a, b) => {
+        const pr = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+        if (pr !== 0) return pr;
+        return new Date(a.requestedAt).getTime() - new Date(b.requestedAt).getTime();
+      });
+    }
+    return mapped;
   }
 
   async cancelByCustomer(customerId: string, sessionId: string) {
@@ -329,8 +424,18 @@ export class SafetyAssistanceService {
     sessionId: string,
     reason: SafetyAssistanceClosedReason,
     actorUserId?: string,
+    resolutionNotes?: string,
   ) {
-    return this.closeSession(sessionId, reason, SafetyAssistanceStatus.COMPLETED, actorUserId);
+    if (!resolutionNotes?.trim()) {
+      throw AppError.badRequest('Resolution reason is required to close an assistance session');
+    }
+    return this.closeSession(
+      sessionId,
+      reason,
+      SafetyAssistanceStatus.COMPLETED,
+      actorUserId,
+      resolutionNotes.trim(),
+    );
   }
 
   async closeSession(
@@ -338,6 +443,7 @@ export class SafetyAssistanceService {
     closedReason: SafetyAssistanceClosedReason,
     status: SafetyAssistanceStatus = SafetyAssistanceStatus.COMPLETED,
     actorUserId?: string,
+    resolutionNotes?: string,
   ) {
     const session = await prisma.safetyAssistanceSession.findUnique({
       where: { id: sessionId },
@@ -367,6 +473,7 @@ export class SafetyAssistanceService {
           closedAt: new Date(),
           closedReason,
           callEndedAt: new Date(),
+          ...(resolutionNotes ? { resolutionNotes } : {}),
         },
       });
 
@@ -384,6 +491,7 @@ export class SafetyAssistanceService {
             activeSessionId: null,
             isAvailable: true,
             operatorStatus: SafetyOperatorStatus.AVAILABLE,
+            lastActiveAt: new Date(),
           },
         });
       }
@@ -393,7 +501,7 @@ export class SafetyAssistanceService {
           sessionId,
           eventType: 'SESSION_CLOSED',
           actorId: actorUserId,
-          eventMetadata: { closedReason, status },
+          eventMetadata: { closedReason, status, resolutionNotes: resolutionNotes ?? null },
         },
       });
     });
@@ -421,11 +529,21 @@ export class SafetyAssistanceService {
   }
 
   async drainQueue() {
-    const next = await prisma.safetyAssistanceSession.findFirst({
+    // Priority-aware dequeue: CRITICAL first, then oldest within priority band.
+    const queued = await prisma.safetyAssistanceSession.findMany({
       where: { status: SafetyAssistanceStatus.QUEUED },
       orderBy: { requestedAt: 'asc' },
+      take: 40,
     });
-    if (!next) return;
+    if (queued.length === 0) return;
+
+    queued.sort((a, b) => {
+      const rank = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+      if (rank !== 0) return rank;
+      return a.requestedAt.getTime() - b.requestedAt.getTime();
+    });
+
+    const next = queued[0]!;
     const assigned = await this.tryAssignOperator(next.id);
     if (assigned.status === SafetyAssistanceStatus.ASSIGNED) {
       try {
@@ -444,37 +562,81 @@ export class SafetyAssistanceService {
     const operator = await prisma.safetyOperator.findUnique({ where: { userId: operatorUserId } });
     if (!operator) throw AppError.forbidden('Not a registered safety operator');
 
+    if (
+      operator.operatorStatus === SafetyOperatorStatus.SUSPENDED ||
+      operator.operatorStatus === SafetyOperatorStatus.INACTIVE ||
+      operator.operatorStatus === SafetyOperatorStatus.TRAINING ||
+      operator.operatorStatus === SafetyOperatorStatus.ON_BREAK
+    ) {
+      throw AppError.forbidden(`Operator cannot accept sessions while ${operator.operatorStatus}`);
+    }
+    if (!operator.canHandleAssistance) {
+      throw AppError.forbidden('Operator lacks assistance permission');
+    }
+
     const session = await prisma.$transaction(async (tx) => {
       const current = await tx.safetyAssistanceSession.findUnique({ where: { id: sessionId } });
       if (!current) throw AppError.notFound('Assistance session not found');
-      const acceptAllowed: SafetyAssistanceStatus[] = [
-        SafetyAssistanceStatus.REQUESTED,
-        SafetyAssistanceStatus.QUEUED,
-      ];
-      if (!acceptAllowed.includes(current.status) && current.assignedOperatorId !== operator.id) {
-        throw AppError.conflict('Session already assigned', 'DUPLICATE_ASSIGNMENT');
+
+      // Already assigned to this operator — idempotent accept.
+      if (
+        current.assignedOperatorId === operator.id &&
+        current.status !== SafetyAssistanceStatus.REQUESTED &&
+        current.status !== SafetyAssistanceStatus.QUEUED
+      ) {
+        return current;
       }
 
-      if (operator.activeSessionId && operator.activeSessionId !== sessionId) {
-        throw AppError.conflict('Operator already has an active session', 'DUPLICATE_ASSIGNMENT');
-      }
-
-      await tx.safetyOperator.update({
-        where: { id: operator.id },
-        data: {
-          activeSessionId: sessionId,
-          isAvailable: false,
-          operatorStatus: SafetyOperatorStatus.BUSY,
+      const activeCount = await tx.safetyAssistanceSession.count({
+        where: {
+          assignedOperatorId: operator.id,
+          status: { in: ACTIVE_ASSISTANCE_STATUSES },
         },
       });
+      const max = Math.max(1, operator.maxConcurrentSessions);
+      if (activeCount >= max && operator.activeSessionId !== sessionId) {
+        throw AppError.conflict('Operator already has an active session', 'OPERATOR_AT_CAPACITY');
+      }
 
-      const updated = await tx.safetyAssistanceSession.update({
-        where: { id: sessionId },
+      // Atomic claim — prevents two operators accepting the same waiting request.
+      const claimed = await tx.safetyAssistanceSession.updateMany({
+        where: {
+          id: sessionId,
+          status: {
+            in: [SafetyAssistanceStatus.REQUESTED, SafetyAssistanceStatus.QUEUED],
+          },
+          assignedOperatorId: null,
+        },
         data: {
           assignedOperatorId: operator.id,
           status: SafetyAssistanceStatus.ASSIGNED,
           assignedAt: new Date(),
         },
+      });
+
+      if (claimed.count === 0) {
+        throw AppError.conflict('Session already assigned', 'DUPLICATE_ASSIGNMENT');
+      }
+
+      const operatorClaimed = await tx.safetyOperator.updateMany({
+        where: {
+          id: operator.id,
+          OR: [{ activeSessionId: null }, { activeSessionId: sessionId }],
+        },
+        data: {
+          activeSessionId: sessionId,
+          isAvailable: false,
+          operatorStatus: SafetyOperatorStatus.BUSY,
+          lastActiveAt: new Date(),
+        },
+      });
+
+      if (operatorClaimed.count === 0) {
+        throw AppError.conflict('Operator already has an active session', 'OPERATOR_AT_CAPACITY');
+      }
+
+      const updated = await tx.safetyAssistanceSession.findUniqueOrThrow({
+        where: { id: sessionId },
       });
 
       await tx.safetyAssistanceEvent.create({
@@ -491,6 +653,11 @@ export class SafetyAssistanceService {
 
     const callResult = await this.initiateCall(sessionId, operatorUserId);
     this.emitSessionUpdate(session.customerId, sessionId, operator.id);
+    getSocketGateway()?.emitToAdmin('admin:safety:request', {
+      sessionId,
+      status: 'ASSIGNED',
+      operatorId: operator.id,
+    });
     return callResult.session;
   }
 
@@ -559,20 +726,38 @@ export class SafetyAssistanceService {
     return this.getSession(sessionId, { adminId: 'admin' });
   }
 
-  async addNote(sessionId: string, note: string, actorUserId: string) {
-    await prisma.safetyAssistanceEvent.create({
-      data: {
-        sessionId,
-        eventType: 'NOTE',
-        actorId: actorUserId,
-        eventMetadata: { note },
-      },
-    });
-    await prisma.safetyAssistanceSession.update({
-      where: { id: sessionId },
-      data: { notes: note },
-    });
-    return this.getSession(sessionId, { adminId: 'admin' });
+  async addNote(
+    sessionId: string,
+    note: string,
+    actorUserId: string,
+    noteType: import('./safety-assistance.types').SafetyAssistanceNoteType = 'GENERAL',
+  ) {
+    const { addInvestigationNote } = await import('./safety-assistance-history');
+    const detail = await addInvestigationNote(sessionId, note, actorUserId, noteType);
+    return detail.session;
+  }
+
+  async listHistory(filters: import('./safety-assistance.types').SafetyAssistanceHistoryFilters) {
+    const { listAssistanceHistory } = await import('./safety-assistance-history');
+    return listAssistanceHistory(filters);
+  }
+
+  async getHistoryStats(filters: import('./safety-assistance.types').SafetyAssistanceHistoryFilters) {
+    const { getAssistanceHistoryStats } = await import('./safety-assistance-history');
+    return getAssistanceHistoryStats(filters);
+  }
+
+  async getInvestigation(sessionId: string) {
+    const { getInvestigationDetail } = await import('./safety-assistance-history');
+    return getInvestigationDetail(sessionId);
+  }
+
+  async exportHistory(
+    filters: import('./safety-assistance.types').SafetyAssistanceHistoryFilters,
+    actorUserId?: string,
+  ) {
+    const { exportAssistanceHistoryCsv } = await import('./safety-assistance-history');
+    return exportAssistanceHistoryCsv(filters, actorUserId);
   }
 
   async escalateToSos(sessionId: string, actorUserId: string, notes?: string) {
@@ -598,7 +783,10 @@ export class SafetyAssistanceService {
 
     await prisma.safetyAssistanceSession.update({
       where: { id: sessionId },
-      data: { status: SafetyAssistanceStatus.ESCALATED },
+      data: {
+        status: SafetyAssistanceStatus.ESCALATED,
+        priority: SafetyAssistancePriority.CRITICAL,
+      },
     });
 
     await prisma.safetyAssistanceEvent.create({
@@ -606,7 +794,10 @@ export class SafetyAssistanceService {
         sessionId,
         eventType: 'ESCALATED_TO_SOS',
         actorId: actorUserId,
-        eventMetadata: { incidentId: result.incident.id },
+        eventMetadata: {
+          incidentId: result.incident.id,
+          priority: SafetyAssistancePriority.CRITICAL,
+        },
       },
     });
 
@@ -778,7 +969,7 @@ export class SafetyAssistanceService {
     const ageMs = Date.now() - location.recordedAt.getTime();
     const stale = ageMs > env().LOCATION_STALE_SECONDS * 1000;
 
-    return {
+    const payload = {
       pilotId: session.pilotId,
       stale,
       lastUpdatedAt: location.recordedAt.toISOString(),
@@ -791,73 +982,126 @@ export class SafetyAssistanceService {
         timestamp: location.recordedAt.toISOString(),
       },
     };
+
+    getSocketGateway()?.emitToAdmin('admin:safety:pilot', {
+      sessionId,
+      ...payload,
+    });
+
+    return payload;
   }
 
-  async listOperators() {
-    const ops = await prisma.safetyOperator.findMany({ orderBy: { displayName: 'asc' } });
-    return ops.map(toOperatorDto);
-  }
+  /** Ride pickup/drop + optional last known pilot pin for the assistance map workspace. */
+  async getSessionMapContext(sessionId: string, actorUserId: string) {
+    const session = await prisma.safetyAssistanceSession.findUnique({
+      where: { id: sessionId },
+      include: { ride: true },
+    });
+    if (!session) throw AppError.notFound('Assistance session not found');
 
-  async upsertOperator(input: {
-    userId: string;
-    displayName: string;
-    phone: string;
-    avatarUrl?: string;
-    isAvailable?: boolean;
-  }) {
-    const user = await prisma.user.findUnique({ where: { id: input.userId } });
-    if (!user || user.userType !== UserType.ADMIN) {
-      throw AppError.badRequest('Safety operators must be linked to an ADMIN user');
+    const user = await prisma.user.findUnique({ where: { id: actorUserId } });
+    if (user?.userType !== UserType.ADMIN) throw AppError.forbidden();
+
+    let pilotLocation: Awaited<ReturnType<SafetyAssistanceService['getPilotLocationForSession']>> | null =
+      null;
+    if (session.pilotId && ACTIVE_ASSISTANCE_STATUSES.includes(session.status)) {
+      try {
+        pilotLocation = await this.getPilotLocationForSession(sessionId, actorUserId);
+      } catch {
+        pilotLocation = null;
+      }
     }
 
-    const op = await prisma.safetyOperator.upsert({
-      where: { userId: input.userId },
-      create: {
-        userId: input.userId,
-        displayName: input.displayName,
-        phone: input.phone,
-        avatarUrl: input.avatarUrl,
-        isAvailable: input.isAvailable ?? false,
-        operatorStatus: input.isAvailable
-          ? SafetyOperatorStatus.AVAILABLE
-          : SafetyOperatorStatus.OFFLINE,
+    return {
+      sessionId,
+      ride: {
+        pickup: {
+          latitude: Number(session.ride.pickupLat),
+          longitude: Number(session.ride.pickupLng),
+          address: session.ride.pickupAddress,
+        },
+        drop: {
+          latitude: Number(session.ride.dropLat),
+          longitude: Number(session.ride.dropLng),
+          address: session.ride.dropAddress,
+        },
       },
-      update: {
-        displayName: input.displayName,
-        phone: input.phone,
-        avatarUrl: input.avatarUrl,
-        ...(input.isAvailable !== undefined
-          ? {
-              isAvailable: input.isAvailable,
-              operatorStatus: input.isAvailable
-                ? SafetyOperatorStatus.AVAILABLE
-                : SafetyOperatorStatus.OFFLINE,
-            }
-          : {}),
+      /** Customer phone GPS is not streamed on assistance sessions yet — pickup is the known point. */
+      customerLocation: {
+        source: 'ride_pickup' as const,
+        latitude: Number(session.ride.pickupLat),
+        longitude: Number(session.ride.pickupLng),
+        stale: true,
+        note: 'Customer live GPS is not available on assistance sessions; showing ride pickup.',
       },
-    });
-    return toOperatorDto(op);
+      pilotLocation,
+    };
+  }
+
+  /** Flat list for Live Assistance reassignment pickers (backward compatible). */
+  async listOperators() {
+    const result = await operatorWorkforceService.listOperators({ limit: 200, offset: 0 });
+    return result.operators;
+  }
+
+  async listOperatorsPaged(query: Parameters<typeof operatorWorkforceService.listOperators>[0]) {
+    return operatorWorkforceService.listOperators(query);
+  }
+
+  async upsertOperator(input: UpsertSafetyOperatorInput, actorId?: string, ipAddress?: string) {
+    return operatorWorkforceService.createOperator(input, actorId, ipAddress);
   }
 
   async updateOperator(
     operatorId: string,
-    patch: { isAvailable?: boolean; operatorStatus?: SafetyOperatorStatus; displayName?: string; phone?: string },
+    patch: {
+      isAvailable?: boolean;
+      operatorStatus?: SafetyOperatorStatus;
+      displayName?: string;
+      phone?: string;
+      maxConcurrentSessions?: number;
+      city?: string | null;
+      shift?: UpsertSafetyOperatorInput['shift'];
+      department?: string | null;
+      email?: string | null;
+      supervisorOverride?: boolean;
+      reason?: string;
+    },
+    actorId?: string,
+    ipAddress?: string,
   ) {
-    const op = await prisma.safetyOperator.update({
-      where: { id: operatorId },
-      data: {
-        ...patch,
-        ...(patch.isAvailable === true
-          ? { operatorStatus: SafetyOperatorStatus.AVAILABLE }
-          : patch.isAvailable === false
-            ? { operatorStatus: SafetyOperatorStatus.OFFLINE }
-            : {}),
-      },
-    });
-    return toOperatorDto(op);
+    if (patch.operatorStatus) {
+      return operatorWorkforceService.updateStatus(
+        operatorId,
+        {
+          operatorStatus: patch.operatorStatus,
+          reason: patch.reason,
+          supervisorOverride: patch.supervisorOverride,
+        },
+        actorId,
+        ipAddress,
+      );
+    }
+    if (patch.isAvailable !== undefined && Object.keys(patch).every((k) =>
+      ['isAvailable', 'supervisorOverride', 'reason'].includes(k),
+    )) {
+      return operatorWorkforceService.setAvailability(
+        operatorId,
+        patch.isAvailable,
+        actorId,
+        ipAddress,
+        { allowWhileBusy: patch.supervisorOverride, reason: patch.reason },
+      );
+    }
+    return operatorWorkforceService.updateProfile(operatorId, patch, actorId, ipAddress);
   }
 
-  async getDashboardStats() {
+  async getDashboardStats(): Promise<SafetyAssistanceStatsDto> {
+    const warnSeconds = env().SAFETY_ASSISTANCE_SLA_WARN_SECONDS;
+    const alertSeconds = env().SAFETY_ASSISTANCE_SLA_ALERT_SECONDS;
+    const supervisorSeconds = env().SAFETY_ASSISTANCE_SLA_SUPERVISOR_SECONDS;
+    const provider = getSafetyCallProvider();
+
     const [
       activeSessions,
       waiting,
@@ -865,6 +1109,8 @@ export class SafetyAssistanceService {
       busyOps,
       connectedCalls,
       escalated,
+      waitingRows,
+      criticalWaiting,
     ] = await Promise.all([
       prisma.safetyAssistanceSession.count({
         where: { status: { in: ACTIVE_ASSISTANCE_STATUSES } },
@@ -888,7 +1134,27 @@ export class SafetyAssistanceService {
       prisma.safetyAssistanceSession.count({
         where: { status: SafetyAssistanceStatus.ESCALATED },
       }),
+      prisma.safetyAssistanceSession.findMany({
+        where: {
+          status: { in: [SafetyAssistanceStatus.REQUESTED, SafetyAssistanceStatus.QUEUED] },
+        },
+        select: { requestedAt: true },
+      }),
+      prisma.safetyAssistanceSession.count({
+        where: {
+          status: { in: [SafetyAssistanceStatus.REQUESTED, SafetyAssistanceStatus.QUEUED] },
+          priority: SafetyAssistancePriority.CRITICAL,
+        },
+      }),
     ]);
+
+    const waits = waitingRows.map((row) =>
+      Math.max(0, Math.floor((Date.now() - row.requestedAt.getTime()) / 1000)),
+    );
+    const avgWaitSeconds =
+      waits.length > 0 ? Math.round(waits.reduce((a, b) => a + b, 0) / waits.length) : null;
+    const longestWaitSeconds = waits.length > 0 ? Math.max(...waits) : null;
+    const overdueWaiting = waits.filter((w) => w >= warnSeconds).length;
 
     return {
       activeSessions,
@@ -898,9 +1164,168 @@ export class SafetyAssistanceService {
       connectedCalls,
       activeMonitoredRides: activeSessions,
       escalatedIncidents: escalated,
-      voiceProvider: getSafetyCallProvider().name,
-      voiceProductionReady: getSafetyCallProvider().isProductionReady,
+      criticalWaiting,
+      overdueWaiting,
+      avgWaitSeconds,
+      longestWaitSeconds,
+      voiceProvider: provider.name,
+      voiceProductionReady: provider.isProductionReady,
+      voiceEnvironment: provider.isProductionReady
+        ? 'production'
+        : provider.name === 'development'
+          ? 'development'
+          : 'sandbox',
+      sla: {
+        warnSeconds,
+        alertSeconds,
+        supervisorSeconds,
+      },
     };
+  }
+
+  async getTimeline(sessionId: string): Promise<SafetyAssistanceEventDto[]> {
+    const session = await prisma.safetyAssistanceSession.findUnique({
+      where: { id: sessionId },
+      select: { id: true },
+    });
+    if (!session) throw AppError.notFound('Assistance session not found');
+
+    const events = await prisma.safetyAssistanceEvent.findMany({
+      where: { sessionId },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return events.map((e) => ({
+      id: e.id,
+      sessionId: e.sessionId,
+      eventType: e.eventType,
+      actorId: e.actorId,
+      eventMetadata: e.eventMetadata,
+      createdAt: e.createdAt.toISOString(),
+    }));
+  }
+
+  getProviderHealth(): VoiceProviderHealthDto {
+    const provider = getSafetyCallProvider();
+    const productionReady = provider.isProductionReady;
+    const environment = productionReady
+      ? 'production'
+      : provider.name === 'development'
+        ? 'development'
+        : 'sandbox';
+
+    return {
+      provider: provider.name,
+      environment,
+      operational: productionReady,
+      productionReady,
+      message: productionReady
+        ? 'Voice calling is configured for production.'
+        : 'Voice calling is not configured for production.',
+      checkedAt: new Date().toISOString(),
+      lastFailure: null,
+    };
+  }
+
+  async updatePriority(
+    sessionId: string,
+    priority: SafetyAssistancePriority,
+    actorUserId: string,
+  ) {
+    const session = await prisma.safetyAssistanceSession.findUnique({ where: { id: sessionId } });
+    if (!session) throw AppError.notFound('Assistance session not found');
+
+    if (
+      session.priority === SafetyAssistancePriority.CRITICAL &&
+      priority !== SafetyAssistancePriority.CRITICAL
+    ) {
+      // Downgrading CRITICAL requires an explicit audit — still allowed for admins, but logged.
+      await prisma.auditLog.create({
+        data: {
+          actorId: actorUserId,
+          action: 'safety_assistance.priority.downgrade_critical',
+          entityType: 'SafetyAssistanceSession',
+          entityId: sessionId,
+          metadata: { from: session.priority, to: priority },
+        },
+      });
+    }
+
+    await prisma.safetyAssistanceSession.update({
+      where: { id: sessionId },
+      data: { priority },
+    });
+
+    await prisma.safetyAssistanceEvent.create({
+      data: {
+        sessionId,
+        eventType: 'PRIORITY_CHANGED',
+        actorId: actorUserId,
+        eventMetadata: { from: session.priority, to: priority },
+      },
+    });
+
+    this.emitSessionUpdate(session.customerId, sessionId, session.assignedOperatorId);
+    return this.getSession(sessionId, { adminId: 'admin' });
+  }
+
+  /**
+   * Re-queue ASSIGNED sessions that never initiated a call within the configured timeout.
+   * Frees the operator so the queue can progress.
+   */
+  async sweepStaleAssignments() {
+    const timeoutSeconds = env().SAFETY_OPERATOR_ASSIGNMENT_TIMEOUT_SECONDS;
+    const cutoff = new Date(Date.now() - timeoutSeconds * 1000);
+
+    const stale = await prisma.safetyAssistanceSession.findMany({
+      where: {
+        status: SafetyAssistanceStatus.ASSIGNED,
+        callInitiatedAt: null,
+        assignedAt: { lt: cutoff },
+      },
+      take: 20,
+    });
+
+    for (const session of stale) {
+      await prisma.$transaction(async (tx) => {
+        if (session.assignedOperatorId) {
+          await tx.safetyOperator.updateMany({
+            where: { id: session.assignedOperatorId, activeSessionId: session.id },
+            data: {
+              activeSessionId: null,
+              isAvailable: true,
+              operatorStatus: SafetyOperatorStatus.AVAILABLE,
+            },
+          });
+        }
+
+        await tx.safetyAssistanceSession.update({
+          where: { id: session.id },
+          data: {
+            assignedOperatorId: null,
+            assignedAt: null,
+            status: SafetyAssistanceStatus.QUEUED,
+          },
+        });
+
+        await tx.safetyAssistanceEvent.create({
+          data: {
+            sessionId: session.id,
+            eventType: 'ASSIGNMENT_TIMEOUT',
+            eventMetadata: { timeoutSeconds, previousOperatorId: session.assignedOperatorId },
+          },
+        });
+      });
+
+      this.emitSessionUpdate(session.customerId, session.id, null);
+      getSocketGateway()?.emitToAdmin('admin:safety:request', {
+        sessionId: session.id,
+        status: 'QUEUED',
+        reason: 'ASSIGNMENT_TIMEOUT',
+      });
+    }
+
+    return { swept: stale.length };
   }
 
   private emitSessionUpdate(

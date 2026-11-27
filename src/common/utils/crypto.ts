@@ -48,3 +48,26 @@ export function generateRideNumber(): string {
   const rand = randomBytes(3).toString('hex').toUpperCase();
   return `FLT${ts}${rand}`;
 }
+
+/**
+ * Production display IDs for ops (Customer / Pilot / Vehicle).
+ * UUID remains the database primary key and foreign-key target.
+ * Format mirrors rideNumber: PREFIX + base36 timestamp + random hex.
+ */
+export function generateEntityNumber(prefix: 'CUS' | 'PLT' | 'VEH'): string {
+  const ts = Date.now().toString(36).toUpperCase();
+  const rand = randomBytes(3).toString('hex').toUpperCase();
+  return `${prefix}${ts}${rand}`;
+}
+
+export function generateCustomerNumber(): string {
+  return generateEntityNumber('CUS');
+}
+
+export function generatePilotNumber(): string {
+  return generateEntityNumber('PLT');
+}
+
+export function generateVehicleNumber(): string {
+  return generateEntityNumber('VEH');
+}

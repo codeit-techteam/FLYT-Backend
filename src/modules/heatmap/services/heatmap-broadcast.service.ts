@@ -101,6 +101,35 @@ export class HeatmapBroadcastService {
     }
     gateway.emitToRoom(HEATMAP_ROOMS.admin(), 'admin:heatmap:update', payload);
   }
+
+  emitConfigurationUpdate(input: {
+    scope: string;
+    scopeKey: string;
+    cityId: string | null;
+    zoneId: string | null;
+    categoryId: string | null;
+    version: number;
+    configId: string | null;
+  }): void {
+    const gateway = getSocketGateway();
+    if (!gateway) return;
+    const payload = {
+      type: 'heatmap:config.updated',
+      scope: input.scope,
+      scopeKey: input.scopeKey,
+      cityId: input.cityId,
+      zoneId: input.zoneId,
+      categoryId: input.categoryId,
+      version: input.version,
+      updatedAt: new Date().toISOString(),
+    };
+    gateway.emitToRoom(HEATMAP_ROOMS.admin(), 'heatmap:config.updated', payload);
+    gateway.emitToRoom(HEATMAP_ROOMS.admin(), 'admin:heatmap:configuration:update', payload);
+    if (input.cityId) {
+      gateway.emitToRoom(HEATMAP_ROOMS.city(input.cityId), 'heatmap:config.updated', payload);
+      gateway.emitToRoom(HEATMAP_ROOMS.city(input.cityId), 'admin:heatmap:configuration:update', payload);
+    }
+  }
 }
 
 export const heatmapBroadcastService = new HeatmapBroadcastService();

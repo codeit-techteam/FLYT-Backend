@@ -158,3 +158,167 @@ describe('Heatmap Redis key design', () => {
     expect(HEATMAP_KEYS.demandSet(8, 'cat', 'abc')).toContain('heatmap:demand');
   });
 });
+
+describe('Heatmap category compatibility', () => {
+  it('maps CAB pilot vehicles to car request codes including MINI/SEDAN/SUV', async () => {
+    const { requestCodesServedByPilot } = await import(
+      '../../src/modules/heatmap/heatmap-category.util'
+    );
+    const codes = requestCodesServedByPilot('CAB');
+    expect(codes).toEqual(expect.arrayContaining(['CAB', 'MINI', 'SEDAN', 'SUV']));
+    expect(codes).not.toContain('BIKE');
+  });
+
+  it('keeps BIKE exact-only', async () => {
+    const { requestCodesServedByPilot } = await import(
+      '../../src/modules/heatmap/heatmap-category.util'
+    );
+    expect(requestCodesServedByPilot('BIKE')).toEqual(['BIKE']);
+  });
+});
+
+describe('Heatmap configuration inheritance', () => {
+  const defaults = {
+    resolution: 8,
+    demandWindowSeconds: 300,
+    pilotFreshnessSeconds: 60,
+    greenThreshold: 0.5,
+    yellowThreshold: 1.5,
+    orangeThreshold: 3,
+    redThreshold: 5,
+    zeroSupplyIntensity: 'RED' as const,
+    emaAlpha: 0.35,
+    hysteresisMargin: 0.25,
+    broadcastIntervalMs: 5000,
+    snapshotIntervalSeconds: 60,
+    enabled: true,
+  };
+
+  it('overrides only the fields a child scope sets', async () => {
+    const { mergeHeatmapLayers } = await import(
+      '../../src/modules/heatmap/heatmap-config.resolve'
+    );
+    const merged = mergeHeatmapLayers(
+      defaults,
+      [
+        {
+          scope: 'GLOBAL',
+          label: 'Global Default',
+          scopeKey: 'global',
+          version: 1,
+          values: { resolution: 8, demandWindowSeconds: 300, pilotFreshnessSeconds: 60 },
+        },
+        {
+          scope: 'CITY',
+          label: 'Hyderabad',
+          scopeKey: 'city:hyderabad',
+          version: 2,
+          values: { resolution: 8 },
+        },
+        {
+          scope: 'ZONE',
+          label: 'Gachibowli',
+          scopeKey: 'zone:gachibowli',
+          version: 3,
+          values: { pilotFreshnessSeconds: 45 },
+        },
+        {
+          scope: 'CATEGORY',
+          label: 'Bike',
+          scopeKey: 'city-category:hyderabad:bike',
+          version: 4,
+          values: { demandWindowSeconds: 180 },
+        },
+      ],
+      'CATEGORY',
+    );
+
+    expect(merged.values.resolution).toBe(8);
+    expect(merged.values.pilotFreshnessSeconds).toBe(45);
+    expect(merged.values.demandWindowSeconds).toBe(180);
+    expect(merged.fields.demandWindowSeconds.overriddenHere).toBe(true);
+    expect(merged.fields.pilotFreshnessSeconds.overriddenHere).toBe(false);
+    expect(merged.fields.pilotFreshnessSeconds.sourceLabel).toBe('Gachibowli');
+    expect(merged.fields.resolution.sourceLabel).toBe('Hyderabad');
+  });
+
+  it('inherits enabled=false and does not treat a null child as enabled', async () => {
+    const { mergeHeatmapLayers } = await import(
+      '../../src/modules/heatmap/heatmap-config.resolve'
+    );
+    const merged = mergeHeatmapLayers(
+      defaults,
+      [
+        {
+          scope: 'CITY',
+          label: 'Hyderabad',
+          scopeKey: 'city:hyderabad',
+          version: 2,
+          values: { enabled: false },
+        },
+        {
+          scope: 'ZONE',
+          label: 'Gachibowli',
+          scopeKey: 'zone:gachibowli',
+          version: 3,
+          values: { pilotFreshnessSeconds: 45 },
+        },
+      ],
+      'ZONE',
+    );
+    expect(merged.values.enabled).toBe(false);
+    expect(merged.fields.enabled.overriddenHere).toBe(false);
+    expect(merged.fields.pilotFreshnessSeconds.overriddenHere).toBe(true);
+  });
+
+  it('rejects unordered thresholds, bad resolution, window, and freshness', async () => {
+    const { validateOverridePatch } = await import(
+      '../../src/modules/heatmap/heatmap-config.resolve'
+    );
+    expect(() =>
+      validateOverridePatch(
+        { greenThreshold: 5, yellowThreshold: 1, orangeThreshold: 3, redThreshold: 4 },
+        defaults,
+      ),
+    ).toThrow(/strictly ordered/);
+    expect(() => validateOverridePatch({ resolution: 7 }, defaults)).toThrow(/resolution/i);
+    expect(() => validateOverridePatch({ demandWindowSeconds: 10 }, defaults)).toThrow(/Demand window/);
+    expect(() => validateOverridePatch({ pilotFreshnessSeconds: 5 }, defaults)).toThrow(/freshness/i);
+    expect(() => validateOverridePatch({ greenThreshold: -1 }, defaults)).toThrow(/non-negative/);
+  });
+
+  it('builds stable scope keys and parent chains', async () => {
+    const { heatmapScopeKey, parentLayerKeys } = await import(
+      '../../src/modules/heatmap/heatmap-config.resolve'
+    );
+    expect(heatmapScopeKey({ scope: 'GLOBAL' })).toBe('global');
+    expect(heatmapScopeKey({ scope: 'CITY', cityId: 'hyderabad' })).toBe('city:hyderabad');
+    expect(heatmapScopeKey({ scope: 'ZONE', cityId: 'hyderabad', zoneId: 'zone-1' })).toBe(
+      'zone:zone-1',
+    );
+    expect(
+      heatmapScopeKey({ scope: 'CATEGORY', cityId: 'hyderabad', categoryId: 'bike' }),
+    ).toBe('city-category:hyderabad:bike');
+    expect(parentLayerKeys({ scope: 'CITY', cityId: 'hyderabad' })).toEqual(['global']);
+    expect(
+      parentLayerKeys({
+        scope: 'CATEGORY',
+        cityId: 'hyderabad',
+        zoneId: 'zone-1',
+        categoryId: 'bike',
+      }),
+    ).toEqual(['global', 'city:hyderabad', 'zone:zone-1', 'city-category:hyderabad:bike']);
+  });
+});
+
+describe('Heatmap zero-demand cells', () => {
+  it('does not mark zero demand + zero supply as critical unmet demand', () => {
+    const result = heatmapCalculationService.calculate({
+      activeDemand: 0,
+      availablePilots: 0,
+      config: defaultHeatmapConfig(),
+    });
+    expect(result.unmetDemand).toBe(false);
+    expect(result.intensity).toBe('GREY');
+  });
+});

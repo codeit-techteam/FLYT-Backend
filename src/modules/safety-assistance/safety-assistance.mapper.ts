@@ -5,11 +5,16 @@ import type {
   SafetyAssistanceSession,
   SafetyCall,
   SafetyOperator,
+  SOSIncident,
   User,
   Vehicle,
 } from '@prisma/client';
 import { getSafetyCallProvider } from '../../infrastructure/voice';
-import type { SafetyAssistanceSessionDto, SafetyOperatorDto } from './safety-assistance.types';
+import { env } from '../../config/env';
+import type { SafetyAssistanceSessionDto } from './safety-assistance.types';
+import { toOperatorDto } from './operator-workforce';
+
+export { toOperatorDto };
 
 type SessionWithRelations = SafetyAssistanceSession & {
   assignedOperator?: SafetyOperator | null;
@@ -22,19 +27,26 @@ type SessionWithRelations = SafetyAssistanceSession & {
         vehicles?: Vehicle[];
       })
     | null;
+  sosIncident?: Pick<SOSIncident, 'id'> | null;
 };
 
-export function toOperatorDto(op: SafetyOperator): SafetyOperatorDto {
-  return {
-    id: op.id,
-    userId: op.userId,
-    displayName: op.displayName,
-    phone: op.phone,
-    avatarUrl: op.avatarUrl,
-    operatorStatus: op.operatorStatus,
-    isAvailable: op.isAvailable,
-    activeSessionId: op.activeSessionId,
-  };
+function computeWaitingSeconds(session: SafetyAssistanceSession): number | null {
+  const end = session.assignedAt ?? (session.closedAt ? session.closedAt : new Date());
+  if (session.status === 'REQUESTED' || session.status === 'QUEUED') {
+    return Math.max(0, Math.floor((Date.now() - session.requestedAt.getTime()) / 1000));
+  }
+  if (session.assignedAt) {
+    return Math.max(0, Math.floor((session.assignedAt.getTime() - session.requestedAt.getTime()) / 1000));
+  }
+  if (session.closedAt) {
+    return Math.max(0, Math.floor((end.getTime() - session.requestedAt.getTime()) / 1000));
+  }
+  return null;
+}
+
+function secondsBetween(from: Date | null | undefined, to: Date | null | undefined): number | null {
+  if (!from || !to) return null;
+  return Math.max(0, Math.floor((to.getTime() - from.getTime()) / 1000));
 }
 
 export function toSessionDto(
@@ -45,6 +57,9 @@ export function toSessionDto(
   const latestCall = session.calls?.[0];
   const provider = getSafetyCallProvider();
   const vehicle = session.pilot?.vehicles?.[0];
+  const waitingSeconds = computeWaitingSeconds(session);
+  const warnSeconds = env().SAFETY_ASSISTANCE_SLA_WARN_SECONDS;
+  const isWaiting = session.status === 'REQUESTED' || session.status === 'QUEUED';
 
   return {
     id: session.id,
@@ -53,6 +68,9 @@ export function toSessionDto(
     pilotId: session.pilotId,
     assignedOperatorId: session.assignedOperatorId,
     status: session.status,
+    priority: session.priority,
+    requestReason: session.requestReason,
+    resolutionNotes: session.resolutionNotes,
     requestedAt: session.requestedAt.toISOString(),
     assignedAt: session.assignedAt?.toISOString() ?? null,
     callInitiatedAt: session.callInitiatedAt?.toISOString() ?? null,
@@ -60,12 +78,20 @@ export function toSessionDto(
     callEndedAt: session.callEndedAt?.toISOString() ?? null,
     closedAt: session.closedAt?.toISOString() ?? null,
     closedReason: session.closedReason,
+    waitingSeconds,
+    slaOverdue: isWaiting && waitingSeconds != null && waitingSeconds >= warnSeconds,
+    linkedIncidentId: session.sosIncident?.id ?? null,
+    city: session.assignedOperator?.city ?? null,
+    responseSeconds: secondsBetween(session.requestedAt, session.assignedAt),
+    handleSeconds: secondsBetween(session.assignedAt, session.closedAt),
     operator: session.assignedOperator
       ? {
           id: session.assignedOperator.id,
           displayName: session.assignedOperator.displayName,
           avatarUrl: session.assignedOperator.avatarUrl,
           operatorStatus: session.assignedOperator.operatorStatus,
+          phone: includeSensitive ? session.assignedOperator.phone : undefined,
+          city: session.assignedOperator.city,
         }
       : null,
     call: latestCall
@@ -132,6 +158,24 @@ export const sessionInclude = {
     include: {
       user: { select: { phone: true } },
       vehicles: { where: { status: 'ACTIVE' as const }, take: 1 },
+    },
+  },
+  sosIncident: { select: { id: true } },
+};
+
+export const sessionIncludeWithCalls = {
+  ...sessionInclude,
+  calls: { orderBy: { createdAt: 'desc' as const } },
+  sosIncident: {
+    select: {
+      id: true,
+      status: true,
+      incidentType: true,
+      createdAt: true,
+      resolvedAt: true,
+      responderAssignment: {
+        select: { pilotId: true, status: true },
+      },
     },
   },
 };

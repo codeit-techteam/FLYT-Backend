@@ -56,6 +56,7 @@ describe('Customer extensions: delete, places, payments, feedback', () => {
     const pilot = await prisma.pilot.create({
       data: {
         userId: pilotUser.id,
+        pilotNumber: `PLTTEST${suffix}`,
         firstName: 'Test',
         lastName: 'Pilot',
         status: 'ACTIVE',

@@ -1,6 +1,6 @@
 /** Operating cities for heatmap, surge, and service-area checks. */
 
-export type FlytCityId = 'hyderabad' | 'kolkata';
+export type FlytCityId = string;
 
 export type FlytCity = {
   id: FlytCityId;
@@ -18,7 +18,8 @@ export type FlytCity = {
   polygonRing: Array<[number, number]>;
 };
 
-export const FLYT_CITIES: Record<FlytCityId, FlytCity> = {
+/** Compile-time / seed defaults. Prefer DB OperatingCity via findCityForLatLngAsync. */
+export const FLYT_CITIES: Record<string, FlytCity> = {
   hyderabad: {
     id: 'hyderabad',
     name: 'Hyderabad',
@@ -62,13 +63,32 @@ export const FLYT_CITIES: Record<FlytCityId, FlytCity> = {
 
 export const FLYT_CITY_IDS = Object.keys(FLYT_CITIES) as FlytCityId[];
 
+export function getFlytCity(cityId: string): FlytCity | undefined {
+  return (runtimeCities ?? FLYT_CITIES)[cityId] ?? FLYT_CITIES[cityId];
+}
+
+/** Throws when the city slug is unknown (admin filters / analytics). */
+export function requireFlytCity(cityId: string): FlytCity {
+  const city = getFlytCity(cityId);
+  if (!city) {
+    throw new Error(`Unknown cityId "${cityId}"`);
+  }
+  return city;
+}
+
+let runtimeCities: Record<string, FlytCity> | null = null;
+let runtimeCitiesLoadedAt = 0;
+const RUNTIME_TTL_MS = 60_000;
+
 export function cityDisplayName(cityId: string): string {
-  const city = FLYT_CITIES[cityId as FlytCityId];
-  return city?.name ?? cityId;
+  const map = runtimeCities ?? (FLYT_CITIES as Record<string, FlytCity>);
+  return map[cityId]?.name ?? cityId;
 }
 
 export function servedCityNames(): string {
-  return FLYT_CITY_IDS.map((id) => FLYT_CITIES[id].name).join(' and ');
+  const cities = Object.values(runtimeCities ?? FLYT_CITIES);
+  if (cities.length === 0) return Object.values(FLYT_CITIES).map((c) => c.name).join(' and ');
+  return cities.map((c) => c.name).join(' and ');
 }
 
 function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -82,16 +102,24 @@ function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): nu
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
-/** Nearest configured city whose radius contains the point, or null. */
-export function findCityForLatLng(lat: number, lng: number): FlytCity | null {
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+function matchCityFromMap(
+  map: Record<string, FlytCity>,
+  lat: number,
+  lng: number,
+): FlytCity | null {
   let best: { city: FlytCity; km: number } | null = null;
-  for (const city of Object.values(FLYT_CITIES)) {
+  for (const city of Object.values(map)) {
     const km = haversineKm(lat, lng, city.latitude, city.longitude);
     if (km > city.radiusKm) continue;
     if (!best || km < best.km) best = { city, km };
   }
   return best?.city ?? null;
+}
+
+/** Synchronous lookup against cached/runtime cities (falls back to seed constants). */
+export function findCityForLatLng(lat: number, lng: number): FlytCity | null {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return matchCityFromMap(runtimeCities ?? FLYT_CITIES, lat, lng);
 }
 
 export function resolveCityIdFromLatLng(lat: number, lng: number): FlytCityId | null {
@@ -105,4 +133,32 @@ export function resolveCityIdFromBounds(bounds: {
   const lat = (bounds.northEast.latitude + bounds.southWest.latitude) / 2;
   const lng = (bounds.northEast.longitude + bounds.southWest.longitude) / 2;
   return resolveCityIdFromLatLng(lat, lng);
+}
+
+/** Refresh runtime city map from OperatingCity table (best-effort). */
+export async function refreshRuntimeCities(): Promise<Record<string, FlytCity>> {
+  try {
+    const { serviceAreasService } = await import('../service-areas/service-areas.service');
+    const map = await serviceAreasService.loadFlytCities();
+    runtimeCities = map;
+    runtimeCitiesLoadedAt = Date.now();
+    return map;
+  } catch {
+    runtimeCities = { ...FLYT_CITIES };
+    runtimeCitiesLoadedAt = Date.now();
+    return runtimeCities;
+  }
+}
+
+/** Async city lookup that prefers DB-backed operating cities. */
+export async function findCityForLatLngAsync(lat: number, lng: number): Promise<FlytCity | null> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (!runtimeCities || Date.now() - runtimeCitiesLoadedAt > RUNTIME_TTL_MS) {
+    await refreshRuntimeCities();
+  }
+  return matchCityFromMap(runtimeCities ?? FLYT_CITIES, lat, lng);
+}
+
+export function getRuntimeCities(): Record<string, FlytCity> {
+  return runtimeCities ?? FLYT_CITIES;
 }

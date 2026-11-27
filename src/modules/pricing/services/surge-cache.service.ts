@@ -25,16 +25,39 @@ export class SurgeCacheService {
     );
   }
 
-  async isEmergencyDisabled(): Promise<boolean> {
-    const v = await this.redis().get(SURGE_KEYS.emergencyDisable());
-    return v === '1';
+  async isEmergencyDisabled(scope?: { cityId?: string | null; zoneId?: string | null }): Promise<boolean> {
+    const redis = this.redis();
+    if ((await redis.get(SURGE_KEYS.emergencyDisable())) === '1') return true;
+    if (scope?.zoneId && (await redis.get(SURGE_KEYS.emergencyDisableZone(scope.zoneId))) === '1') {
+      return true;
+    }
+    if (scope?.cityId && (await redis.get(SURGE_KEYS.emergencyDisableCity(scope.cityId))) === '1') {
+      return true;
+    }
+    return false;
   }
 
-  async setEmergencyDisabled(disabled: boolean): Promise<void> {
+  async setEmergencyDisabled(
+    disabled: boolean,
+    scope?: { cityId?: string | null; zoneId?: string | null },
+  ): Promise<void> {
+    const redis = this.redis();
+    if (scope?.zoneId) {
+      const key = SURGE_KEYS.emergencyDisableZone(scope.zoneId);
+      if (disabled) await redis.set(key, '1');
+      else await redis.del(key);
+      return;
+    }
+    if (scope?.cityId) {
+      const key = SURGE_KEYS.emergencyDisableCity(scope.cityId);
+      if (disabled) await redis.set(key, '1');
+      else await redis.del(key);
+      return;
+    }
     if (disabled) {
-      await this.redis().set(SURGE_KEYS.emergencyDisable(), '1');
+      await redis.set(SURGE_KEYS.emergencyDisable(), '1');
     } else {
-      await this.redis().del(SURGE_KEYS.emergencyDisable());
+      await redis.del(SURGE_KEYS.emergencyDisable());
     }
   }
 

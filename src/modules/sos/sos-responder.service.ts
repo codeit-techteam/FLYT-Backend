@@ -1,7 +1,33 @@
-import { SosCooldownStatus } from '@prisma/client';
+import {
+  Prisma,
+  SosCooldownStatus,
+  SosResponderParticipationAction,
+} from '@prisma/client';
 import { prisma } from '../../config/database';
+import { getSocketGateway } from '../../config/socket';
 import { AppError } from '../../common/errors/AppError';
 import { getSosConfig } from './sos.config';
+
+async function recordParticipation(
+  pilotId: string,
+  action: SosResponderParticipationAction,
+  opts?: {
+    actorId?: string;
+    reason?: string;
+    metadata?: Prisma.InputJsonValue;
+  },
+) {
+  await prisma.sosResponderParticipationEvent.create({
+    data: {
+      pilotId,
+      actorType: 'PILOT',
+      actorId: opts?.actorId ?? null,
+      action,
+      reason: opts?.reason ?? null,
+      metadata: opts?.metadata ?? undefined,
+    },
+  });
+}
 
 export class SosResponderService {
   async getOrCreateProfile(pilotId: string) {
@@ -19,23 +45,46 @@ export class SosResponderService {
       throw AppError.badRequest('Only active pilots can opt into SOS responder programme');
     }
 
-    return prisma.sosResponderProfile.upsert({
+    const previous = await prisma.sosResponderProfile.findUnique({ where: { pilotId } });
+
+    const profile = await prisma.sosResponderProfile.upsert({
       where: { pilotId },
       create: {
         pilotId,
         optedIn: true,
         optedInAt: new Date(),
+        pausedByPilot: false,
+        pausedAt: null,
+        pauseReason: null,
       },
       update: {
         optedIn: true,
-        optedInAt: new Date(),
+        optedInAt: previous?.optedIn ? previous.optedInAt ?? new Date() : new Date(),
         optedOutAt: null,
+        pausedByPilot: false,
+        pausedAt: null,
+        pauseReason: null,
       },
     });
+
+    await recordParticipation(pilotId, SosResponderParticipationAction.OPT_IN, {
+      actorId: pilotId,
+      metadata: { previousOptedIn: previous?.optedIn ?? false },
+    });
+
+    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+      event: 'opted_in',
+      pilotId,
+      at: new Date().toISOString(),
+    });
+
+    return profile;
   }
 
-  async optOut(pilotId: string) {
-    return prisma.sosResponderProfile.upsert({
+  async optOut(pilotId: string, reason?: string) {
+    const previous = await prisma.sosResponderProfile.findUnique({ where: { pilotId } });
+
+    const profile = await prisma.sosResponderProfile.upsert({
       where: { pilotId },
       create: {
         pilotId,
@@ -45,8 +94,88 @@ export class SosResponderService {
       update: {
         optedIn: false,
         optedOutAt: new Date(),
+        pausedByPilot: false,
+        pausedAt: null,
+        pauseReason: null,
       },
     });
+
+    await recordParticipation(pilotId, SosResponderParticipationAction.OPT_OUT, {
+      actorId: pilotId,
+      reason,
+      metadata: { previousOptedIn: previous?.optedIn ?? false },
+    });
+
+    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+      event: 'opted_out',
+      pilotId,
+      at: new Date().toISOString(),
+    });
+
+    return profile;
+  }
+
+  async pause(pilotId: string, reason?: string) {
+    const profile = await this.getOrCreateProfile(pilotId);
+    if (!profile.optedIn) {
+      throw AppError.badRequest('Opt into the SOS responder programme before pausing');
+    }
+    if (profile.adminDisabled) {
+      throw AppError.badRequest('Participation is administratively disabled');
+    }
+
+    const updated = await prisma.sosResponderProfile.update({
+      where: { pilotId },
+      data: {
+        pausedByPilot: true,
+        pausedAt: new Date(),
+        pauseReason: reason?.trim() || null,
+      },
+    });
+
+    await recordParticipation(pilotId, SosResponderParticipationAction.PAUSE, {
+      actorId: pilotId,
+      reason,
+    });
+
+    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+      event: 'paused',
+      pilotId,
+      at: new Date().toISOString(),
+    });
+
+    return updated;
+  }
+
+  async resume(pilotId: string) {
+    const profile = await this.getOrCreateProfile(pilotId);
+    if (!profile.optedIn) {
+      throw AppError.badRequest('Opt into the SOS responder programme before resuming');
+    }
+    if (profile.adminDisabled) {
+      throw AppError.badRequest('Participation is administratively disabled');
+    }
+
+    const updated = await prisma.sosResponderProfile.update({
+      where: { pilotId },
+      data: {
+        pausedByPilot: false,
+        pausedAt: null,
+        pauseReason: null,
+      },
+    });
+
+    await recordParticipation(pilotId, SosResponderParticipationAction.RESUME, {
+      actorId: pilotId,
+    });
+
+    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+      event: 'resumed',
+      pilotId,
+      at: new Date().toISOString(),
+    });
+
+    return updated;
   }
 
   async getStatus(pilotId: string) {
@@ -98,6 +227,10 @@ export class SosResponderService {
     return {
       optedIn: profile.optedIn,
       optedInAt: profile.optedInAt?.toISOString() ?? null,
+      pausedByPilot: profile.pausedByPilot,
+      pausedAt: profile.pausedAt?.toISOString() ?? null,
+      adminDisabled: profile.adminDisabled,
+      adminDisableReason: profile.adminDisableReason,
       reliabilityScore: Number(profile.reliabilityScore),
       totalResponses: profile.totalResponses,
       verifiedCompletions: profile.verifiedCompletions,

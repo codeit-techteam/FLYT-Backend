@@ -38,6 +38,12 @@ export type RideStatusEnvelope = {
   startOtp?: string;
   finalFare?: number;
   pilotId?: string | null;
+  /** Present on cancellation envelopes. */
+  cancelledBy?: string;
+  cancelledAt?: string;
+  reasonCode?: string;
+  reasonText?: string;
+  offerId?: string;
 };
 
 /**
@@ -184,20 +190,32 @@ export class RideStateService {
   emitLifecycle(
     ride: Ride,
     fromStatus: RideStatus,
-    input: Pick<TransitionInput, 'payload' | 'to'>,
+    input: Pick<TransitionInput, 'payload' | 'to'> & {
+      /** Extra pilots to notify on cancel (e.g. pending-offer recipients). */
+      notifyPilotIds?: string[];
+    },
   ): void {
     const gateway = getSocketGateway();
     if (!gateway) return;
 
+    const payload = input.payload ?? {};
     const envelope = this.buildEnvelope(ride, {
-      message: typeof input.payload?.message === 'string' ? input.payload.message : undefined,
-      startOtp: typeof input.payload?.startOtp === 'string' ? input.payload.startOtp : undefined,
+      message: typeof payload.message === 'string' ? payload.message : undefined,
+      startOtp: typeof payload.startOtp === 'string' ? payload.startOtp : undefined,
       finalFare:
-        typeof input.payload?.finalFare === 'number'
-          ? input.payload.finalFare
+        typeof payload.finalFare === 'number'
+          ? payload.finalFare
           : ride.finalFare != null
             ? Number(ride.finalFare)
             : undefined,
+      cancelledBy: typeof payload.cancelledBy === 'string' ? payload.cancelledBy : undefined,
+      reasonCode: typeof payload.reasonCode === 'string' ? payload.reasonCode : undefined,
+      reasonText: typeof payload.reasonText === 'string' ? payload.reasonText : undefined,
+      cancelledAt:
+        ride.status === RideStatus.CANCELLED
+          ? (ride.cancelledAt?.toISOString() ?? new Date().toISOString())
+          : undefined,
+      offerId: typeof payload.offerId === 'string' ? payload.offerId : undefined,
     });
 
     gateway.emitToCustomer(ride.customerId, 'customer:ride:status', envelope);
@@ -207,13 +225,21 @@ export class RideStateService {
       status: ride.status,
       statusVersion: ride.statusVersion,
       fromStatus,
+      cancelledBy: envelope.cancelledBy,
+      cancelledAt: envelope.cancelledAt,
+      reasonCode: envelope.reasonCode,
     });
 
     if (ride.status === RideStatus.CANCELLED) {
       gateway.emitToCustomer(ride.customerId, 'customer:ride:cancelled', envelope);
       gateway.emitToRide(ride.id, 'ride:cancelled', envelope);
-      if (ride.pilotId) {
-        gateway.emitToPilot(ride.pilotId, 'pilot:ride:cancelled', envelope);
+      const pilotIds = new Set<string>();
+      if (ride.pilotId) pilotIds.add(ride.pilotId);
+      for (const id of input.notifyPilotIds ?? []) {
+        if (id) pilotIds.add(id);
+      }
+      for (const pilotId of pilotIds) {
+        gateway.emitToPilot(pilotId, 'pilot:ride:cancelled', envelope);
       }
     }
 

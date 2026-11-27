@@ -1,23 +1,36 @@
 import { Router } from 'express';
 import { UserType } from '@prisma/client';
 import { z } from 'zod';
-import { authenticate, authorize } from '../../common/middleware/authenticate';
+import { authenticate, authorize, requirePermission } from '../../common/middleware/authenticate';
 import { validateRequest } from '../../common/middleware/validateRequest';
 import { adminController } from './admin.controller';
+import { adminTeamRouter } from '../admin-team/admin-team.routes';
+import { auditRouter } from '../audit/audit.routes';
+import { platformSettingsRouter } from '../platform-settings/platform-settings.routes';
+import { integrationsRouter } from '../integrations/integrations.routes';
 
 export const adminRouter = Router();
 
 adminRouter.use(authenticate, authorize(UserType.ADMIN));
 
-adminRouter.get('/dashboard', adminController.dashboard);
-adminRouter.get('/live-operations', adminController.liveOperations);
-adminRouter.get('/fleet/pilots', adminController.fleetPilots);
-adminRouter.get('/search', adminController.search);
-adminRouter.get('/audit-logs', adminController.auditLogs);
+adminRouter.get('/cities', adminController.cities);
+adminRouter.get('/dashboard', requirePermission('dashboard:read'), adminController.dashboard);
+adminRouter.get('/analytics/bundle', requirePermission('dashboard:read'), adminController.analyticsBundle);
+adminRouter.get('/analytics/zones', requirePermission('dashboard:read'), adminController.zoneAnalytics);
+adminRouter.get('/analytics/city-snapshot', requirePermission('dashboard:read'), adminController.citySnapshot);
+adminRouter.get('/live-operations', requirePermission('rides:read'), adminController.liveOperations);
+adminRouter.get('/fleet/pilots', requirePermission('pilots:read'), adminController.fleetPilots);
+adminRouter.get('/search', requirePermission('dashboard:read'), adminController.search);
+// Audit logs are served by auditRouter mounted at /admin/audit-logs
 
-adminRouter.get('/schedule-settings', adminController.getScheduleSettings);
+adminRouter.get(
+  '/schedule-settings',
+  requirePermission('settings:read'),
+  adminController.getScheduleSettings,
+);
 adminRouter.patch(
   '/schedule-settings',
+  requirePermission('settings:schedule:write'),
   validateRequest({
     body: z
       .object({
@@ -37,24 +50,43 @@ adminRouter.patch(
         allowedCategoryIds: z.array(z.string().uuid()).optional(),
         allowedZoneIds: z.array(z.string().uuid()).optional(),
       })
-      .strict(),
+      .strict()
+      .superRefine((val, ctx) => {
+        if (
+          val.minLeadMinutes != null &&
+          val.maxHoursAhead != null &&
+          val.maxHoursAhead * 60 <= val.minLeadMinutes
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'maxHoursAhead must exceed minLeadMinutes',
+            path: ['maxHoursAhead'],
+          });
+        }
+      }),
   }),
   adminController.updateScheduleSettings,
 );
 
-adminRouter.get('/rides', adminController.rides);
-adminRouter.get('/scheduled-rides', adminController.scheduledRides);
-adminRouter.get('/rides/:rideId/dispatch-diagnostics', adminController.rideDispatchDiagnostics);
-adminRouter.get('/rides/:rideId', adminController.rideDetail);
+adminRouter.get('/rides', requirePermission('rides:read'), adminController.rides);
+adminRouter.get('/scheduled-rides', requirePermission('rides:read'), adminController.scheduledRides);
+adminRouter.get(
+  '/rides/:rideId/dispatch-diagnostics',
+  requirePermission('rides:read'),
+  adminController.rideDispatchDiagnostics,
+);
+adminRouter.get('/rides/:rideId', requirePermission('rides:read'), adminController.rideDetail);
 
-adminRouter.get('/pilots', adminController.pilots);
+adminRouter.get('/pilots', requirePermission('pilots:read'), adminController.pilots);
 adminRouter.get(
   '/pilots/:pilotId',
+  requirePermission('pilots:read'),
   validateRequest({ params: z.object({ pilotId: z.string().uuid() }) }),
   adminController.pilotDetail,
 );
 adminRouter.post(
   '/pilots/:pilotId/approve',
+  requirePermission('pilots:write'),
   validateRequest({
     params: z.object({ pilotId: z.string().uuid() }),
     body: z.object({ notes: z.string().max(2000).optional() }).optional(),
@@ -63,6 +95,7 @@ adminRouter.post(
 );
 adminRouter.post(
   '/pilots/:pilotId/reject',
+  requirePermission('pilots:write'),
   validateRequest({
     params: z.object({ pilotId: z.string().uuid() }),
     body: z.object({ reason: z.string().min(3).max(2000) }),
@@ -71,6 +104,7 @@ adminRouter.post(
 );
 adminRouter.patch(
   '/pilots/:pilotId/status',
+  requirePermission('pilots:write'),
   validateRequest({
     params: z.object({ pilotId: z.string().uuid() }),
     body: z.object({
@@ -164,6 +198,49 @@ adminRouter.post(
   adminController.settleCashCollection,
 );
 adminRouter.get('/pricing-configurations', adminController.pricingConfigurations);
+adminRouter.get('/pricing-catalog', adminController.pricingCatalog);
+adminRouter.post(
+  '/pricing-configurations',
+  validateRequest({
+    body: z
+      .object({
+        serviceCategoryId: z.string().uuid(),
+        vehicleCategoryId: z.string().uuid(),
+        cityId: z.string().min(1).max(64).nullable().optional(),
+        zoneId: z.string().uuid().nullable().optional(),
+        currency: z.string().length(3).optional(),
+        baseFare: z.number().nonnegative().max(100_000),
+        perKmRate: z.number().nonnegative().max(10_000),
+        perMinuteRate: z.number().nonnegative().max(10_000),
+        waitingPerMinute: z.number().nonnegative().max(10_000).optional(),
+        freeWaitingMinutes: z.number().int().nonnegative().max(240).optional(),
+        bookingFee: z.number().nonnegative().max(100_000).optional(),
+        nightSurchargePercent: z.number().min(0).max(100).optional(),
+        nightStartMinute: z.number().int().min(0).max(1440).nullable().optional(),
+        nightEndMinute: z.number().int().min(0).max(1440).nullable().optional(),
+        airportSurcharge: z.number().nonnegative().max(100_000).optional(),
+        taxPercent: z.number().min(0).max(100).optional(),
+        minimumFare: z.number().nonnegative().max(100_000),
+        cancellationFee: z.number().nonnegative().max(100_000).optional(),
+        commissionPercent: z.number().min(0).max(100),
+        isActive: z.boolean().optional(),
+        effectiveFrom: z.string().datetime().optional(),
+        effectiveTo: z.string().datetime().nullable().optional(),
+      })
+      .strict(),
+  }),
+  adminController.createPricingConfiguration,
+);
+adminRouter.post(
+  '/pricing-configurations/:configId/duplicate',
+  validateRequest({ params: z.object({ configId: z.string().uuid() }) }),
+  adminController.duplicatePricingConfiguration,
+);
+adminRouter.get(
+  '/pricing-configurations/:configId/history',
+  validateRequest({ params: z.object({ configId: z.string().uuid() }) }),
+  adminController.pricingConfigurationHistory,
+);
 adminRouter.patch(
   '/pricing-configurations/:configId',
   validateRequest({
@@ -174,10 +251,21 @@ adminRouter.patch(
         perKmRate: z.number().nonnegative().max(10_000).optional(),
         perMinuteRate: z.number().nonnegative().max(10_000).optional(),
         waitingPerMinute: z.number().nonnegative().max(10_000).optional(),
+        freeWaitingMinutes: z.number().int().nonnegative().max(240).optional(),
+        bookingFee: z.number().nonnegative().max(100_000).optional(),
+        nightSurchargePercent: z.number().min(0).max(100).optional(),
+        nightStartMinute: z.number().int().min(0).max(1440).nullable().optional(),
+        nightEndMinute: z.number().int().min(0).max(1440).nullable().optional(),
+        airportSurcharge: z.number().nonnegative().max(100_000).optional(),
+        taxPercent: z.number().min(0).max(100).optional(),
         minimumFare: z.number().nonnegative().max(100_000).optional(),
         cancellationFee: z.number().nonnegative().max(100_000).optional(),
         commissionPercent: z.number().min(0).max(100).optional(),
         isActive: z.boolean().optional(),
+        cityId: z.string().min(1).max(64).nullable().optional(),
+        zoneId: z.string().uuid().nullable().optional(),
+        effectiveFrom: z.string().datetime().optional(),
+        effectiveTo: z.string().datetime().nullable().optional(),
       })
       .strict(),
   }),
@@ -260,3 +348,9 @@ adminRouter.patch(
   }),
   adminController.updatePromotion,
 );
+
+// Administration governance (team, audit, settings, integrations)
+adminRouter.use('/team', adminTeamRouter);
+adminRouter.use('/audit-logs', auditRouter);
+adminRouter.use('/settings', platformSettingsRouter);
+adminRouter.use('/integrations', integrationsRouter);

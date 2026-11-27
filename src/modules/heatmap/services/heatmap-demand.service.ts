@@ -1,7 +1,7 @@
 import { HeatmapDemandEventType, type RideStatus } from '@prisma/client';
 import { prisma } from '../../../config/database';
 import { logger } from '../../../config/logger';
-import { getHeatmapConfig } from '../heatmap.config';
+import { getHeatmapConfig, widestHeatmapWindow } from '../heatmap.config';
 import { resolveCityIdFromLatLng } from '../../geo/cities';
 import { HEATMAP_DEFAULT_CITY_ID } from '../heatmap.constants';
 import { ACTIVE_DEMAND_RIDE_STATUSES } from '../heatmap.types';
@@ -140,8 +140,8 @@ export class HeatmapDemandService {
 
   /** Rebuild active demand sets from authoritative DB (Redis recovery). */
   async rebuildActiveDemandFromDb(cityId: string): Promise<number> {
-    const config = await getHeatmapConfig({ cityId });
-    const windowStart = new Date(Date.now() - config.demandWindowSeconds * 1000);
+    const widest = await widestHeatmapWindow(cityId);
+    const windowStart = new Date(Date.now() - widest.demandWindowSeconds * 1000);
 
     const activeRides = await prisma.ride.findMany({
       where: {
@@ -154,6 +154,7 @@ export class HeatmapDemandService {
         pickupLng: true,
         serviceCategoryId: true,
         zoneId: true,
+        requestedAt: true,
       },
       take: 5000,
     });
@@ -164,17 +165,25 @@ export class HeatmapDemandService {
         resolveCityIdFromLatLng(Number(ride.pickupLat), Number(ride.pickupLng)) ??
         HEATMAP_DEFAULT_CITY_ID;
       if (rideCity !== cityId) continue;
+      const rideConfig = await getHeatmapConfig({
+        cityId,
+        categoryId: ride.serviceCategoryId,
+        zoneId: ride.zoneId,
+      });
+      if (!rideConfig.enabled) continue;
+      const ageSeconds = Math.floor((Date.now() - ride.requestedAt.getTime()) / 1000);
+      if (ageSeconds > rideConfig.demandWindowSeconds) continue;
       const cell = h3Service.latLngToCell(
         Number(ride.pickupLat),
         Number(ride.pickupLng),
-        config.resolution,
+        rideConfig.resolution,
       );
       await heatmapCacheService.addDemandRide(
-        config.resolution,
+        rideConfig.resolution,
         ride.serviceCategoryId,
         cell,
         ride.id,
-        config.demandWindowSeconds + 60,
+        rideConfig.demandWindowSeconds + 60,
       );
       await heatmapCacheService.markCityDirty(cityId, cell, ride.serviceCategoryId);
       count += 1;

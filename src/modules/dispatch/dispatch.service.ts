@@ -21,10 +21,11 @@ import { enqueueOfferExpiry } from '../../infrastructure/queues/ride.queue';
 import { logger } from '../../config/logger';
 import { schedulePolicy } from '../scheduling/scheduling.policy';
 import { findPilotsWithScheduleConflict } from '../scheduling/pilot-schedule-conflict';
+import { isWithinScheduledSearchWindow } from '../scheduling/scheduled-search-window';
 
 export class DispatchService {
   async startDispatch(rideId: string): Promise<void> {
-    const ride = await prisma.ride.findUnique({
+    let ride = await prisma.ride.findUnique({
       where: { id: rideId },
       include: {
         customer: { include: { modeSetting: true } },
@@ -33,8 +34,39 @@ export class DispatchService {
     });
 
     if (!ride) throw AppError.notFound('Ride not found');
+
+    // Scheduled rides that exhausted retries too early must keep searching until pickup.
+    if (
+      ride.rideType === RideType.SCHEDULED &&
+      ride.status === RideStatus.NO_PILOT_FOUND &&
+      !ride.pilotId &&
+      isWithinScheduledSearchWindow(ride)
+    ) {
+      const reopened = await this.reopenScheduledSearch(rideId, 'start_dispatch_reopen');
+      if (!reopened) return;
+      ride = await prisma.ride.findUnique({
+        where: { id: rideId },
+        include: {
+          customer: { include: { modeSetting: true } },
+          serviceCategory: { include: { vehicleCategory: true } },
+        },
+      });
+      if (!ride) return;
+    }
+
     if (ride.status !== RideStatus.REQUESTED && ride.status !== RideStatus.SEARCHING) {
-      throw AppError.conflict(`Cannot dispatch ride in status ${ride.status}`);
+      // Worker retries must not throw after terminal/assigned states — soft no-op.
+      logger.info(
+        {
+          event: 'DISPATCH_SKIPPED',
+          rideId,
+          status: ride.status,
+          rideType: ride.rideType,
+          reason: 'status_not_dispatchable',
+        },
+        'Dispatch skipped — ride not in REQUESTED/SEARCHING',
+      );
+      return;
     }
 
     logger.info(
@@ -42,8 +74,10 @@ export class DispatchService {
         event: 'DISPATCH_TRIGGERED',
         rideId,
         rideMode: ride.mode,
+        rideType: ride.rideType,
         customerId: ride.customerId,
         status: ride.status,
+        scheduledPickupAt: ride.scheduledPickupAt?.toISOString() ?? null,
         serviceCategory: ride.serviceCategory.code,
         vehicleCategory: ride.serviceCategory.vehicleCategory.code,
       },
@@ -59,29 +93,55 @@ export class DispatchService {
     // Prefer DB counter (survives Redis flush); Redis is a fast cache mirror.
     const dbAttempts = ride.dispatchAttemptCount ?? 0;
     const redisAttempts = Number((await redis.get(attemptKey)) ?? 0);
-    const attempts = Math.max(dbAttempts, redisAttempts);
+    let attempts = Math.max(dbAttempts, redisAttempts);
     const maxRetries = dispatchMaxRetriesForMode(ride.mode);
+    const keepSearchingScheduled =
+      ride.rideType === RideType.SCHEDULED && isWithinScheduledSearchWindow(ride);
 
     if (attempts >= maxRetries) {
-      logger.info(
-        {
-          event: 'NO_PILOT_FOUND',
-          rideId,
-          rideMode: ride.mode,
-          attempts,
-          maxRetries,
-          reason: 'max_retries',
-        },
-        'Dispatch exhausted retries',
-      );
-      await this.transition(rideId, RideStatus.NO_PILOT_FOUND, 'system');
-      getSocketGateway()?.emitToCustomer(ride.customerId, 'customer:ride:status', {
-        rideId,
-        status: RideStatus.NO_PILOT_FOUND,
-        message: this.noPilotMessage(ride.mode),
-      });
-      this.notifyNoPilotAvailable(ride.customerId, rideId, ride.rideType);
-      return;
+      if (keepSearchingScheduled) {
+        // Reset the attempt window and keep trying until pickup (+ grace).
+        attempts = 0;
+        await prisma.ride.update({
+          where: { id: rideId },
+          data: { dispatchAttemptCount: 0 },
+        });
+        await redis.set(attemptKey, '0', 'EX', 3600);
+        logger.info(
+          {
+            event: 'SCHEDULED_DISPATCH_RETRY_WINDOW_RESET',
+            rideId,
+            maxRetries,
+            scheduledPickupAt: ride.scheduledPickupAt?.toISOString() ?? null,
+          },
+          'Scheduled ride retry budget reset — still within pickup search window',
+        );
+      } else {
+        logger.info(
+          {
+            event: 'NO_PILOT_FOUND',
+            rideId,
+            rideMode: ride.mode,
+            rideType: ride.rideType,
+            attempts,
+            maxRetries,
+            reason: 'max_retries',
+          },
+          'Dispatch exhausted retries',
+        );
+        await this.transition(rideId, RideStatus.NO_PILOT_FOUND, 'system');
+        emitRealtime(
+          { customerId: ride.customerId, rideId },
+          'customer:ride:status',
+          {
+            rideId,
+            status: RideStatus.NO_PILOT_FOUND,
+            message: this.noPilotMessage(ride.mode),
+          },
+        );
+        this.notifyNoPilotAvailable(ride.customerId, rideId, ride.rideType);
+        return;
+      }
     }
 
     const dispatchAttempt = attempts + 1;
@@ -118,12 +178,48 @@ export class DispatchService {
       radiusMeters,
     });
 
-    // Exclude pilots already offered this ride
+    // Latest offer per pilot — expired rows may be re-offered after cooldown
+    // (unique(rideId,pilotId) means we reuse the row rather than insert again).
     const priorOffers = await prisma.rideOffer.findMany({
       where: { rideId },
-      select: { pilotId: true },
+      select: {
+        pilotId: true,
+        status: true,
+        respondedAt: true,
+        expiresAt: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
     });
-    const offeredIds = new Set(priorOffers.map((o) => o.pilotId));
+    const latestOfferByPilot = new Map<string, (typeof priorOffers)[number]>();
+    for (const offer of priorOffers) {
+      if (!latestOfferByPilot.has(offer.pilotId)) {
+        latestOfferByPilot.set(offer.pilotId, offer);
+      }
+    }
+    const reofferCooldownMs = keepSearchingScheduled ? 45_000 : 90_000;
+    const nowMs = Date.now();
+    const excludedPilotIds = new Set<string>();
+    for (const [pilotId, last] of latestOfferByPilot) {
+      if (
+        last.status === RideOfferStatus.PENDING ||
+        last.status === RideOfferStatus.ACCEPTED
+      ) {
+        excludedPilotIds.add(pilotId);
+        continue;
+      }
+      if (last.status === RideOfferStatus.REJECTED) {
+        // Respect explicit declines for this ride.
+        excludedPilotIds.add(pilotId);
+        continue;
+      }
+      if (last.status === RideOfferStatus.EXPIRED) {
+        const endedAt = (last.respondedAt ?? last.expiresAt ?? last.createdAt).getTime();
+        if (nowMs - endedAt < reofferCooldownMs) {
+          excludedPilotIds.add(pilotId);
+        }
+      }
+    }
 
     const conflictPickupAt = ride.scheduledPickupAt ?? new Date();
     const conflicting = await findPilotsWithScheduleConflict({
@@ -134,7 +230,7 @@ export class DispatchService {
     });
 
     const next = candidates.find(
-      (c) => !offeredIds.has(c.pilotId) && !conflicting.has(c.pilotId),
+      (c) => !excludedPilotIds.has(c.pilotId) && !conflicting.has(c.pilotId),
     );
 
     if (!next) {
@@ -154,7 +250,7 @@ export class DispatchService {
           dispatchAttempt,
           candidateCount: candidates.length,
           eligibleCandidateCount: 0,
-          excludedCount: priorOffers.length,
+          excludedCount: excludedPilotIds.size,
           priorOfferCount: priorOffers.length,
           eligibleRemaining: 0,
           sheRulesApply,
@@ -162,12 +258,20 @@ export class DispatchService {
         'No unused eligible pilots for this attempt',
       );
 
-      if (failImmediately || attempts + 1 >= maxRetries) {
+      const exhaustedRetries = attempts + 1 >= maxRetries;
+      // She FAIL_WITH_MESSAGE still fails immediately for immediate rides only.
+      // Scheduled She rides keep retrying until the pickup search window closes.
+      const giveUpNow =
+        (failImmediately && !keepSearchingScheduled) ||
+        (exhaustedRetries && !keepSearchingScheduled);
+
+      if (giveUpNow) {
         logger.info(
           {
             event: 'NO_PILOT_FOUND',
             rideId,
             rideMode: ride.mode,
+            rideType: ride.rideType,
             attempts: attempts + 1,
             maxRetries,
             reason: sheRulesApply
@@ -179,14 +283,27 @@ export class DispatchService {
           'Dispatch ended with no pilot',
         );
         await this.transition(rideId, RideStatus.NO_PILOT_FOUND, 'system');
-        getSocketGateway()?.emitToCustomer(ride.customerId, 'customer:ride:status', {
-          rideId,
-          status: RideStatus.NO_PILOT_FOUND,
-          message: this.noPilotMessage(ride.mode),
-        });
+        emitRealtime(
+          { customerId: ride.customerId, rideId },
+          'customer:ride:status',
+          {
+            rideId,
+            status: RideStatus.NO_PILOT_FOUND,
+            message: this.noPilotMessage(ride.mode),
+          },
+        );
         this.notifyNoPilotAvailable(ride.customerId, rideId, ride.rideType);
       } else {
-        const delaySeconds = env().DISPATCH_RETRY_DELAY_SECONDS;
+        if (exhaustedRetries && keepSearchingScheduled) {
+          await prisma.ride.update({
+            where: { id: rideId },
+            data: { dispatchAttemptCount: 0 },
+          });
+          await redis.set(attemptKey, '0', 'EX', 3600);
+        }
+        const delaySeconds = keepSearchingScheduled
+          ? Math.max(env().DISPATCH_RETRY_DELAY_SECONDS, 15)
+          : env().DISPATCH_RETRY_DELAY_SECONDS;
         const { enqueueDispatchRetry } = await import('../../infrastructure/queues/ride.queue');
         await enqueueDispatchRetry(rideId, delaySeconds);
         logger.info(
@@ -194,8 +311,11 @@ export class DispatchService {
             event: 'DISPATCH_JOB_CREATED',
             rideId,
             rideMode: ride.mode,
+            rideType: ride.rideType,
             job: 'dispatch-retry',
             delaySeconds,
+            keepSearchingScheduled,
+            reason: candidates.length === 0 ? 'NO_ELIGIBLE_PILOTS' : 'all_candidates_excluded',
           },
           'Dispatch retry enqueued',
         );
@@ -250,6 +370,32 @@ export class DispatchService {
             },
           },
         });
+
+        const existingOffer = await tx.rideOffer.findUnique({
+          where: {
+            rideId_pilotId: { rideId, pilotId: next.pilotId },
+          },
+        });
+        if (existingOffer?.status === RideOfferStatus.PENDING) {
+          return null;
+        }
+        if (existingOffer?.status === RideOfferStatus.ACCEPTED) {
+          return null;
+        }
+        if (existingOffer) {
+          // Reuse unique (rideId, pilotId) row after EXPIRED/REJECTED cooldown.
+          return tx.rideOffer.update({
+            where: { id: existingOffer.id },
+            data: {
+              status: RideOfferStatus.PENDING,
+              score: next.score,
+              distanceM: next.distanceM,
+              etaSeconds: next.etaSeconds,
+              expiresAt,
+              respondedAt: null,
+            },
+          });
+        }
 
         return tx.rideOffer.create({
           data: {
@@ -337,7 +483,7 @@ export class DispatchService {
         offerId: offer.id,
         pilotId: next.pilotId,
         candidateCount: candidates.length,
-        eligibleCandidateCount: candidates.length - offeredIds.size,
+        eligibleCandidateCount: candidates.length - excludedPilotIds.size,
         distanceM: next.distanceM,
         etaSeconds: next.etaSeconds,
         expiresAt: expiresAt.toISOString(),
@@ -491,6 +637,14 @@ export class DispatchService {
         throw AppError.conflict('Pilot is not available to accept this ride');
       }
 
+      if (offer.ride.status === RideStatus.CANCELLED) {
+        throw new AppError(
+          'This ride has been cancelled by the customer.',
+          409,
+          'RIDE_ALREADY_CANCELLED',
+          { rideId: offer.rideId, status: offer.ride.status },
+        );
+      }
       if (
         offer.ride.status !== RideStatus.OFFERED &&
         offer.ride.status !== RideStatus.SEARCHING
@@ -652,9 +806,9 @@ export class DispatchService {
         }
 
         void import('../../infrastructure/queues/notification.queue')
-          .then(({ enqueuePush }) =>
-            enqueuePush({
-              userId: offer.ride.customerId,
+          .then(({ enqueueCustomerPush }) =>
+            enqueueCustomerPush({
+              customerId: offer.ride.customerId,
               title: 'SCHEDULED RIDE',
               body: 'A Pilot has accepted your scheduled ride.',
               data: {
@@ -694,7 +848,7 @@ export class DispatchService {
       },
     });
 
-    getSocketGateway()?.emitToPilot(pilotId, 'pilot:ride:rejected', {
+    emitRealtime({ pilotId }, 'pilot:ride:rejected', {
       offerId,
       rideId: offer.rideId,
     });
@@ -796,7 +950,13 @@ export class DispatchService {
     return recovered;
   }
 
-  /** Expire rides stuck in search after per-mode search timeout (Silver gets a modest bonus). */
+  /**
+   * Expire rides stuck in search after per-mode search timeout (Silver gets a modest bonus).
+   *
+   * CRITICAL: Scheduled rides must NOT use booking-time `requestedAt` — that is often
+   * 30–60+ minutes before dispatch starts, which previously forced NO_PILOT_FOUND within
+   * seconds of the scheduled-dispatch job firing. Scheduled searches run until pickup + prep.
+   */
   async expireStaleSearches(): Promise<number> {
     const baseCutoff = new Date(Date.now() - env().DISPATCH_SEARCH_TIMEOUT_SECONDS * 1000);
     // Fetch a wider window so Silver rides with bonus timeout are still evaluated individually.
@@ -807,8 +967,24 @@ export class DispatchService {
         status: {
           in: [RideStatus.REQUESTED, RideStatus.SEARCHING, RideStatus.OFFERED],
         },
-        requestedAt: { lt: fetchCutoff },
         pilotId: null,
+        OR: [
+          // Immediate (and legacy): booking clock.
+          {
+            rideType: RideType.IMMEDIATE,
+            requestedAt: { lt: fetchCutoff },
+          },
+          // Scheduled: only consider once dispatch has started, and only after pickup window.
+          {
+            rideType: RideType.SCHEDULED,
+            dispatchStartedAt: { not: null },
+            scheduledPickupAt: {
+              lt: new Date(
+                Date.now() - schedulePolicy().pilotPrepMinutes * 60_000,
+              ),
+            },
+          },
+        ],
       },
       take: 50,
       select: {
@@ -818,14 +994,23 @@ export class DispatchService {
         mode: true,
         rideType: true,
         requestedAt: true,
+        dispatchStartedAt: true,
+        scheduledPickupAt: true,
+        scheduledDispatchAt: true,
       },
     });
 
     const now = Date.now();
     let count = 0;
     for (const ride of candidates) {
-      const timeoutMs = searchTimeoutSecondsForMode(ride.mode) * 1000;
-      if (now - ride.requestedAt.getTime() < timeoutMs) continue;
+      if (ride.rideType === RideType.SCHEDULED) {
+        if (isWithinScheduledSearchWindow(ride)) {
+          continue;
+        }
+      } else {
+        const timeoutMs = searchTimeoutSecondsForMode(ride.mode) * 1000;
+        if (now - ride.requestedAt.getTime() < timeoutMs) continue;
+      }
       try {
         await prisma.rideOffer.updateMany({
           where: { rideId: ride.id, status: RideOfferStatus.PENDING },
@@ -842,12 +1027,77 @@ export class DispatchService {
           },
         );
         this.notifyNoPilotAvailable(ride.customerId, ride.id, ride.rideType);
+        logger.info(
+          {
+            event: 'SCHEDULED_SEARCH_EXPIRED',
+            rideId: ride.id,
+            rideType: ride.rideType,
+            scheduledPickupAt: ride.scheduledPickupAt?.toISOString() ?? null,
+          },
+          'Search timed out — marked NO_PILOT_FOUND',
+        );
         count += 1;
       } catch (error) {
         logger.warn({ err: error, rideId: ride.id }, 'Failed to expire stale search');
       }
     }
     return count;
+  }
+
+  /** Reopen a scheduled ride for matching after premature NO_PILOT_FOUND / stuck offer. */
+  async reopenScheduledSearch(
+    rideId: string,
+    reason: string,
+  ): Promise<boolean> {
+    const ride = await prisma.ride.findUnique({ where: { id: rideId } });
+    if (!ride || ride.rideType !== RideType.SCHEDULED || ride.pilotId) return false;
+    if (!isWithinScheduledSearchWindow(ride)) return false;
+    if (
+      ride.status !== RideStatus.NO_PILOT_FOUND &&
+      ride.status !== RideStatus.OFFERED &&
+      ride.status !== RideStatus.SEARCHING
+    ) {
+      return false;
+    }
+
+    if (ride.status === RideStatus.OFFERED) {
+      await prisma.rideOffer.updateMany({
+        where: { rideId, status: RideOfferStatus.PENDING },
+        data: { status: RideOfferStatus.EXPIRED, respondedAt: new Date() },
+      });
+    }
+
+    if (ride.status !== RideStatus.SEARCHING) {
+      if (!canTransition(ride.status, RideStatus.SEARCHING)) return false;
+      await this.transition(rideId, RideStatus.SEARCHING, 'system');
+    }
+
+    await prisma.ride.update({
+      where: { id: rideId },
+      data: {
+        dispatchAttemptCount: 0,
+        dispatchStartedAt: ride.dispatchStartedAt ?? new Date(),
+      },
+    });
+    const redis = getRedis();
+    await redis.set(`dispatch:attempts:${rideId}`, '0', 'EX', 3600);
+
+    logger.info(
+      {
+        event: 'SCHEDULED_DISPATCH_REOPENED',
+        rideId,
+        reason,
+        previousStatus: ride.status,
+        scheduledPickupAt: ride.scheduledPickupAt?.toISOString() ?? null,
+      },
+      'Reopened scheduled ride for continued dispatch',
+    );
+    emitRealtime(
+      { customerId: ride.customerId, rideId },
+      'customer:ride:status',
+      { rideId, status: RideStatus.SEARCHING },
+    );
+    return true;
   }
 
   private notifyNoPilotAvailable(
@@ -857,9 +1107,9 @@ export class DispatchService {
   ): void {
     const isScheduled = rideType === RideType.SCHEDULED;
     void import('../../infrastructure/queues/notification.queue')
-      .then(({ enqueuePush }) =>
-        enqueuePush({
-          userId: customerId,
+      .then(({ enqueueCustomerPush }) =>
+        enqueueCustomerPush({
+          customerId,
           title: isScheduled ? 'SCHEDULED RIDE' : 'Ride update',
           body: isScheduled
             ? 'No Pilot was available for your scheduled ride. Please reschedule or book again.'

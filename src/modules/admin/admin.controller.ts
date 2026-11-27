@@ -3,6 +3,14 @@ import { sendSuccess } from '../../common/utils/response';
 import { adminService } from './admin.service';
 
 export class AdminController {
+  cities = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(res, await adminService.listCities());
+    } catch (error) {
+      next(error);
+    }
+  };
+
   dashboard = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       sendSuccess(
@@ -10,6 +18,7 @@ export class AdminController {
         await adminService.dashboard({
           from: req.query.from as string | undefined,
           to: req.query.to as string | undefined,
+          cityId: req.query.cityId as string | undefined,
         }),
       );
     } catch (error) {
@@ -17,9 +26,14 @@ export class AdminController {
     }
   };
 
-  liveOperations = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+  liveOperations = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      sendSuccess(res, await adminService.liveOperations());
+      sendSuccess(
+        res,
+        await adminService.liveOperations({
+          cityId: req.query.cityId as string | undefined,
+        }),
+      );
     } catch (error) {
       next(error);
     }
@@ -52,6 +66,7 @@ export class AdminController {
           q: req.query.q as string | undefined,
           from: req.query.from as string | undefined,
           to: req.query.to as string | undefined,
+          cityId: req.query.cityId as string | undefined,
           page: req.query.page ? Number(req.query.page) : undefined,
           limit: req.query.limit ? Number(req.query.limit) : undefined,
         }),
@@ -411,9 +426,82 @@ export class AdminController {
     }
   };
 
-  pricingConfigurations = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+  pricingConfigurations = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      sendSuccess(res, await adminService.listPricingConfigurations());
+      const isActive =
+        req.query.isActive === 'true' ? true : req.query.isActive === 'false' ? false : undefined;
+      sendSuccess(
+        res,
+        await adminService.listPricingConfigurations({
+          q: req.query.q as string | undefined,
+          isActive,
+          serviceCategoryId: req.query.serviceCategoryId as string | undefined,
+          vehicleCategoryId: req.query.vehicleCategoryId as string | undefined,
+          cityId: req.query.cityId as string | undefined,
+          zoneId:
+            req.query.zoneId === 'none'
+              ? null
+              : (req.query.zoneId as string | undefined),
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  pricingCatalog = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(res, await adminService.getPricingCatalog());
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  createPricingConfiguration = async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    try {
+      sendSuccess(
+        res,
+        await adminService.createPricingConfiguration(req.body, req.user!.id),
+        201,
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  duplicatePricingConfiguration = async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    try {
+      sendSuccess(
+        res,
+        await adminService.duplicatePricingConfiguration(req.params.configId!, req.user!.id),
+        201,
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  pricingConfigurationHistory = async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    try {
+      sendSuccess(
+        res,
+        await adminService.listPricingConfigurationHistory(
+          req.params.configId!,
+          req.query.limit ? Number(req.query.limit) : 50,
+        ),
+      );
     } catch (error) {
       next(error);
     }
@@ -504,6 +592,52 @@ export class AdminController {
       sendSuccess(
         res,
         await adminService.updateSupportTicket(req.params.ticketId!, req.body, req.user!.id),
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  analyticsBundle = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(
+        res,
+        await adminService.getAnalyticsBundle({
+          cityId: req.query.cityId as string | undefined,
+          zoneId: req.query.zoneId as string | undefined,
+          from: req.query.from as string | undefined,
+          to: req.query.to as string | undefined,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  zoneAnalytics = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(
+        res,
+        await adminService.getZoneAnalytics({
+          cityId: String(req.query.cityId ?? ''),
+          from: req.query.from as string | undefined,
+          to: req.query.to as string | undefined,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  citySnapshot = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(
+        res,
+        await adminService.getCitySnapshot({
+          cityId: req.query.cityId as string | undefined,
+          from: req.query.from as string | undefined,
+          to: req.query.to as string | undefined,
+        }),
       );
     } catch (error) {
       next(error);

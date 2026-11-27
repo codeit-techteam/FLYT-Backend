@@ -73,6 +73,7 @@ async function main() {
       await prisma.vehicle.create({
         data: {
           pilotId,
+          vehicleNumber: `VEH${Date.now().toString(36).toUpperCase()}${TARGET.slice(-4)}`,
           categoryId: cab.id,
           make: 'Maruti Suzuki',
           model: 'Swift',

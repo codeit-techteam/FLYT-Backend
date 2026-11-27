@@ -33,16 +33,31 @@ export interface HeatmapCellPayload extends HeatmapCellMetrics {
   resolution: number;
 }
 
+export interface HeatmapAppliedConfig {
+  resolution: number;
+  demandWindowSeconds: number;
+  pilotFreshnessSeconds: number;
+  configVersion: number | null;
+  scopeKey: string | null;
+  enabled: boolean;
+  generatedAt: string;
+  layers: HeatmapConfigLayerRef[];
+}
+
 export interface HeatmapInitialPayload {
   type: 'heatmap:initial';
   cityId: string;
   categoryId: string | null;
+  zoneId: string | null;
   resolution: number;
+  /** True when the caller asked for a resolution other than the saved configuration. */
+  resolutionMismatch: boolean;
   updatedAt: string;
   staleAfterSeconds: number;
   isDemo: false;
   cells: HeatmapCellPayload[];
   legend: Array<{ color: HeatmapColor; label: string; minPressure: number; maxPressure: number | null }>;
+  appliedConfig: HeatmapAppliedConfig;
 }
 
 export interface HeatmapUpdatePayload {
@@ -64,6 +79,14 @@ export interface HeatmapUpdatePayload {
   >;
 }
 
+export type HeatmapConfigScopeName = 'GLOBAL' | 'CITY' | 'ZONE' | 'CATEGORY';
+
+export interface HeatmapConfigLayerRef {
+  scope: HeatmapConfigScopeName | 'DEFAULT';
+  scopeKey: string | null;
+  version: number | null;
+}
+
 export interface HeatmapRuntimeConfig {
   cityId: string;
   zoneId: string | null;
@@ -82,6 +105,10 @@ export interface HeatmapRuntimeConfig {
   snapshotIntervalSeconds: number;
   enabled: boolean;
   maxZeroSupplyPressure: number;
+  /** Version of the most specific stored layer. Null when only code defaults apply. */
+  configVersion: number | null;
+  scopeKey: string | null;
+  layers: HeatmapConfigLayerRef[];
 }
 
 export interface CellCalculationInput {

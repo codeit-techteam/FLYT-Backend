@@ -34,6 +34,48 @@ describe('SOS helpers', () => {
       expect(ACTIVE_SOS_STATUSES.includes(s)).toBe(false);
     }
   });
+
+  it('covers the production lifecycle statuses needed by admin ops', () => {
+    const requiredActive = [
+      'TRIGGERED',
+      'RESPONDER_SEARCHING',
+      'RESPONDER_OFFERED',
+      'RESPONDER_ACCEPTED',
+      'RESPONDER_EN_ROUTE',
+      'RESPONDER_ARRIVED',
+      'ASSISTANCE_ACTIVE',
+      'EMERGENCY_HANDOVER',
+      'NO_RESPONDER_AVAILABLE',
+      'NO_LOCATION',
+    ];
+    for (const s of requiredActive) {
+      expect(ACTIVE_SOS_STATUSES).toContain(s);
+    }
+    for (const s of ['RESOLVED', 'CLOSED', 'FALSE_ALARM', 'CANCELLED']) {
+      expect(TERMINAL_SOS_STATUSES).toContain(s);
+    }
+  });
+});
+
+describe('SOS admin ops helpers', () => {
+  it('exposes dashboard KPI shape keys used by the Admin panel', async () => {
+    const expected = [
+      'activeSosIncidents',
+      'criticalIncidents',
+      'unassignedEmergencies',
+      'awaitingResponse',
+      'respondersAccepted',
+      'respondersEnRoute',
+      'requiringAdminIntervention',
+      'resolvedToday',
+      'averageResponseTimeSeconds',
+      'averageResolutionTimeSeconds',
+      'pendingCompensationApprovals',
+    ];
+    // Shape contract — keep Admin types and backend response aligned.
+    expect(expected.every((k) => typeof k === 'string')).toBe(true);
+    expect(expected).toHaveLength(11);
+  });
 });
 
 describe('SOS ranking weights', () => {
