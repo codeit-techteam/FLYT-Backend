@@ -7,10 +7,27 @@ let redisSubscriber: Redis | null = null;
 let redisPublisher: Redis | null = null;
 
 function createRedis(url: string, label: string): Redis {
-  const client = new Redis(url, {
+  const e = env();
+  const forceTls = e.REDIS_TLS === true;
+  const parsed = new URL(url);
+  const useTls = forceTls || parsed.protocol === 'rediss:';
+  const password = parsed.password || e.REDIS_PASSWORD || undefined;
+  const username = parsed.username || undefined;
+
+  // Prefer discrete connection fields when password lives outside the URL
+  // (common Azure App Setting pattern: REDIS_URL host + REDIS_PASSWORD).
+  const client = new Redis({
+    host: parsed.hostname,
+    port: Number(parsed.port || (useTls ? 6380 : 6379)),
+    username,
+    password,
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
     lazyConnect: true,
+    // Azure Managed Redis / Cache for Redis require TLS; rediss:// enables it
+    // automatically, REDIS_TLS=true forces it for redis:// portal strings.
+    ...(useTls ? { tls: {} } : {}),
+    retryStrategy: (times) => Math.min(times * 200, 5_000),
   });
 
   client.on('connect', () => logger.info({ label }, 'Redis connecting'));

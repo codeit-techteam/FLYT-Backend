@@ -25,7 +25,15 @@ export function createApp() {
       logger,
       genReqId: (req) => (req as express.Request).requestId,
       autoLogging: {
-        ignore: (req) => req.url === '/health' || req.url === '/live',
+        ignore: (req) => {
+          const url = req.url ?? '';
+          return (
+            url === '/health' ||
+            url === '/live' ||
+            url === '/ready' ||
+            url.startsWith('/health/')
+          );
+        },
       },
       customProps: (req) => ({ requestId: (req as express.Request).requestId }),
       serializers: {

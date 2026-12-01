@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.gitignore'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # CI-only placeholders. Never use Azure production credentials here.
+      # prisma generate reads schema env() and does not connect.
+      NODE_ENV: test
+      APP_ROLE: api
+      DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/flyt_ci?schema=public
+      DIRECT_URL: postgresql://ci:ci@127.0.0.1:5432/flyt_ci?schema=public
+      REDIS_URL: redis://127.0.0.1:6379
+      JWT_ACCESS_SECRET: ci-only-access-secret-at-least-32-characters-long
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-at-least-32-characters-long
+      OTP_PROVIDER: development
+      MAPS_PROVIDER: development
+      PAYMENT_PROVIDER: development
+      PUSH_PROVIDER: development
+      STORAGE_PROVIDER: development
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run prisma:generate
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        # Integration tests need PostgreSQL and Redis. They are not part of CI.
+        run: npm run test:ci -- tests/unit
+
+      - name: Production build
+        run: npm run build
+
+      - name: Verify entrypoints
+        run: |
+          set -euo pipefail
+          test -f dist/server.js
+          test -f dist/workers/index.js
+          test -f dist/workers/health-server.js
+          test -f prisma/migrations/migration_lock.toml
+          test -d prisma/migrations
+          if grep -q "initSocketGateway" dist/workers/index.js; then
+            echo "Worker entrypoint must not start Socket.IO"
+            exit 1
+          fi
+          node scripts/check-migration-safety.mjs --report
+          echo "Entrypoints OK"

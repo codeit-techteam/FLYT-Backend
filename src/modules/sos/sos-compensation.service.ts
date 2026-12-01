@@ -8,7 +8,7 @@ import {
 } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { AppError } from '../../common/errors/AppError';
-import { getSocketGateway } from '../../config/socket';
+import { emitAdminRealtime, emitRealtime, emitRoomRealtime } from '../../config/realtime';
 import { recordSosEvent } from './sos.audit';
 import { getSosConfig } from './sos.config';
 
@@ -154,7 +154,7 @@ export class SosCompensationService {
       metadata: { compensationId },
     });
 
-    getSocketGateway()?.emitToPilot(compensation.responderPilotId, 'sos:responder:compensation', {
+    emitRealtime({ pilotId: compensation.responderPilotId }, 'sos:responder:compensation', {
       compensationId,
       status: 'APPROVED',
       totalReward: Number(updated.totalReward),

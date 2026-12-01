@@ -1,5 +1,6 @@
 # Example production-oriented compose — do NOT use with real secrets committed.
-# Prefer DigitalOcean Managed PostgreSQL + Managed Redis/Valkey in production.
+# For Azure App Service, prefer GitHub Actions zip deploy + OIDC (see docs/AZURE_PRODUCTION_DEPLOYMENT.md).
+# Set RUN_MIGRATIONS_ON_START=true only for single-instance Docker; Azure uses database-migrate.yml.
 
 services:
   api:
@@ -9,6 +10,9 @@ services:
     restart: unless-stopped
     env_file:
       - ../.env.production
+    environment:
+      APP_ROLE: api
+      RUN_MIGRATIONS_ON_START: "false"
     ports:
       - "5000:5000"
     depends_on:
@@ -21,7 +25,13 @@ services:
     restart: unless-stopped
     env_file:
       - ../.env.production
+    environment:
+      APP_ROLE: worker
+      RUN_MIGRATIONS_ON_START: "false"
+    # Health HTTP listens on PORT; Azure App Service Health Check → /health
     command: ["node", "dist/workers/index.js"]
+    ports:
+      - "5001:5000"
 
   nginx:
     image: nginx:1.27-alpine

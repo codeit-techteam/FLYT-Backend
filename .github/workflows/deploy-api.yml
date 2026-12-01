@@ -1,0 +1,132 @@
+name: Deploy API (flyt-api)
+
+# Manual only — do not auto-deploy on push. Require GitHub Environment
+# `production` approval (recommended) before this workflow runs.
+on:
+  workflow_dispatch:
+    inputs:
+      skip_smoke:
+        description: 'Skip remote HTTPS smoke checks'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-api-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  NODE_VERSION: '22'
+  AZURE_WEBAPP_NAME: flyt-api
+  # prisma generate reads these and does not connect. Real URLs stay in App Settings.
+  DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci?schema=public
+  DIRECT_URL: postgresql://ci:ci@127.0.0.1:5432/ci?schema=public
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy flyt-api
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run prisma:generate
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test:ci -- tests/unit
+        env:
+          NODE_ENV: test
+          APP_ROLE: api
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/flyt_ci?schema=public
+          DIRECT_URL: postgresql://ci:ci@127.0.0.1:5432/flyt_ci?schema=public
+          REDIS_URL: redis://127.0.0.1:6379
+          JWT_ACCESS_SECRET: ci-only-access-secret-at-least-32-characters-long
+          JWT_REFRESH_SECRET: ci-only-refresh-secret-at-least-32-characters-long
+          OTP_PROVIDER: development
+          MAPS_PROVIDER: development
+          PAYMENT_PROVIDER: development
+          PUSH_PROVIDER: development
+          STORAGE_PROVIDER: development
+
+      - name: Build
+        run: npm run build
+
+      - name: Package API artifact
+        run: bash scripts/package-azure-artifact.sh api
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Azure Web App (production slot)
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          slot-name: Production
+          package: flyt-api.zip
+
+      - name: Configure API startup command
+        run: |
+          set -euo pipefail
+          RG="$(az resource list --name flyt-api --resource-type Microsoft.Web/sites --query "[0].resourceGroup" -o tsv)"
+          if [ -z "${RG}" ]; then
+            echo "Could not resolve the resource group for flyt-api."
+            echo "The OIDC identity needs read access to Microsoft.Web/sites/flyt-api."
+            exit 1
+          fi
+          echo "Resource group: ${RG}"
+          az webapp config set \
+            --resource-group "${RG}" \
+            --name flyt-api \
+            --startup-file "node dist/server.js" \
+            --output none
+          az webapp config appsettings set \
+            --resource-group "${RG}" \
+            --name flyt-api \
+            --settings \
+              APP_ROLE=api \
+              SCM_DO_BUILD_DURING_DEPLOYMENT=false \
+              ENABLE_ORYX_BUILD=false \
+              DEPLOYMENT_VERSION="${GITHUB_SHA}" \
+            --output none
+          CMD="$(az webapp config show --resource-group "${RG}" --name flyt-api --query appCommandLine -o tsv)"
+          echo "Startup command: ${CMD}"
+          if [ "${CMD}" != "node dist/server.js" ]; then
+            echo "API startup command was not applied"
+            exit 1
+          fi
+
+      - name: API smoke tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.skip_smoke != true }}
+        env:
+          SMOKE_API_BASE_URL: ${{ vars.API_BASE_URL || secrets.API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SMOKE_API_BASE_URL}" ]; then
+            echo "API smoke URL is not configured."
+            echo "Set the production environment variable or secret API_BASE_URL to the public https host of flyt-api."
+            exit 1
+          fi
+          node scripts/smoke-api.mjs

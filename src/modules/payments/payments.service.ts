@@ -4,7 +4,7 @@ import { AppError } from '../../common/errors/AppError';
 import { getPaymentProvider } from '../../infrastructure/payments';
 import { commissionsService } from '../commissions/commissions.service';
 import { ledgerService } from './ledger.service';
-import { getSocketGateway } from '../../config/socket';
+import { emitAdminRealtime, emitRealtime, emitRoomRealtime } from '../../config/realtime';
 import { enqueueWebhookProcessing } from '../../infrastructure/queues/payment.queue';
 
 export class PaymentsService {
@@ -155,7 +155,7 @@ export class PaymentsService {
       pilotPayable: Number(commission.pilotPayable),
     });
 
-    getSocketGateway()?.emitToCustomer(payment.customerId, 'customer:payment:updated', {
+    emitRealtime({ customerId: payment.customerId }, 'customer:payment:updated', {
       paymentId: payment.id,
       rideId: payment.rideId,
       status: PaymentStatus.CAPTURED,

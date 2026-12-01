@@ -5,7 +5,7 @@ import {
   SosVerificationStatus,
 } from '@prisma/client';
 import { prisma } from '../../config/database';
-import { getSocketGateway } from '../../config/socket';
+import { emitAdminRealtime, emitRealtime, emitRoomRealtime } from '../../config/realtime';
 import { AppError } from '../../common/errors/AppError';
 import { enqueueSosJob } from '../../infrastructure/queues/sos.queue';
 import { findRankedSosResponders } from './algorithms/sos-matching';
@@ -33,7 +33,7 @@ export class SosDispatchService {
         where: { id: incidentId },
         data: { status: SosStatus.NO_LOCATION },
       });
-      getSocketGateway()?.emitToAdmin('admin:sos:update', {
+      emitAdminRealtime('admin:sos:update', {
         incidentId,
         status: SosStatus.NO_LOCATION,
         reason: 'no_location_for_search',
@@ -68,7 +68,7 @@ export class SosDispatchService {
       actorRole: 'SYSTEM',
       metadata: { stage, radiusMeters: radius },
     });
-    getSocketGateway()?.emitToAdmin('admin:sos:update', {
+    emitAdminRealtime('admin:sos:update', {
       incidentId,
       status: SosStatus.RESPONDER_SEARCHING,
       stage,
@@ -107,7 +107,7 @@ export class SosDispatchService {
           eventType: 'NO_RESPONDER_AVAILABLE',
           actorRole: 'SYSTEM',
         });
-        getSocketGateway()?.emitToAdmin('admin:sos:update', {
+        emitAdminRealtime('admin:sos:update', {
           incidentId,
           status: SosStatus.NO_RESPONDER_AVAILABLE,
           needsIntervention: true,
@@ -161,7 +161,7 @@ export class SosDispatchService {
 
     for (const offer of offers) {
       const candidate = batch.find((b) => b.pilotId === offer.pilotId)!;
-      getSocketGateway()?.emitToPilot(offer.pilotId, 'sos:responder:offer', {
+      emitRealtime({ pilotId: offer.pilotId }, 'sos:responder:offer', {
         offerId: offer.id,
         incidentId,
         incidentType: incident.incidentType,
@@ -177,14 +177,14 @@ export class SosDispatchService {
           'Your safety comes first. Stop at a safe location, contact FLYT Admin and emergency services when necessary. Do not confront or pursue anyone.',
         score: candidate.score,
       });
-      getSocketGateway()?.emitToRoom(`sos:responder:${offer.pilotId}`, 'sos:responder:offer', {
+      emitRoomRealtime(`sos:responder:${offer.pilotId}`, 'sos:responder:offer', {
         offerId: offer.id,
         incidentId,
         expiresAt: expiresAt.toISOString(),
       });
     }
 
-    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+    emitAdminRealtime('admin:sos:responder', {
       incidentId,
       event: 'offered',
       count: offers.length,
@@ -225,7 +225,7 @@ export class SosDispatchService {
         actorRole: 'SYSTEM',
         metadata: { stage, expiredCount: result.count },
       });
-      getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+      emitAdminRealtime('admin:sos:responder', {
         incidentId,
         event: 'expired',
         count: result.count,
@@ -320,7 +320,7 @@ export class SosDispatchService {
     });
 
     const incident = await prisma.sOSIncident.findUnique({ where: { id: offer.incidentId } });
-    getSocketGateway()?.emitToPilot(pilotId, 'sos:responder:assigned', {
+    emitRealtime({ pilotId: pilotId }, 'sos:responder:assigned', {
       assignmentId: assignment.id,
       incidentId: offer.incidentId,
       incidentNumber: incident?.incidentNumber,
@@ -329,12 +329,12 @@ export class SosDispatchService {
       safetyNotice:
         'Your safety comes first. Stop at a safe location, contact FLYT Admin and emergency services when necessary. Do not confront or pursue anyone.',
     });
-    getSocketGateway()?.emitToRoom(`sos:incident:${offer.incidentId}`, 'sos:responder', {
+    emitRoomRealtime(`sos:incident:${offer.incidentId}`, 'sos:responder', {
       incidentId: offer.incidentId,
       status: 'ACCEPTED',
       assignmentId: assignment.id,
     });
-    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+    emitAdminRealtime('admin:sos:responder', {
       incidentId: offer.incidentId,
       event: 'accepted',
       pilotId,
@@ -443,7 +443,7 @@ export class SosDispatchService {
       metadata: { notes },
     });
 
-    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+    emitAdminRealtime('admin:sos:responder', {
       incidentId,
       event: 'completed',
       pilotId,
@@ -490,11 +490,11 @@ export class SosDispatchService {
       actorId: pilotId,
       actorRole: 'PILOT',
     });
-    getSocketGateway()?.emitToRoom(`sos:incident:${incidentId}`, 'sos:responder', {
+    emitRoomRealtime(`sos:incident:${incidentId}`, 'sos:responder', {
       incidentId,
       status,
     });
-    getSocketGateway()?.emitToAdmin('admin:sos:responder', {
+    emitAdminRealtime('admin:sos:responder', {
       incidentId,
       event: status.toLowerCase(),
       pilotId,

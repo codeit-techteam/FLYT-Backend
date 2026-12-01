@@ -5,7 +5,7 @@ import {
   SosStatus,
 } from '@prisma/client';
 import { prisma } from '../../config/database';
-import { getSocketGateway } from '../../config/socket';
+import { emitAdminRealtime, emitRealtime, emitRoomRealtime } from '../../config/realtime';
 import { logger } from '../../config/logger';
 import { getSmsProvider } from '../../infrastructure/sms';
 import { enqueuePush } from '../../infrastructure/queues/notification.queue';
@@ -126,7 +126,7 @@ export class SosNotificationService {
       metadata: { contactCount: contacts.length, accepted },
     });
 
-    getSocketGateway()?.emitToRoom(`sos:incident:${incidentId}`, 'sos:contact', {
+    emitRoomRealtime(`sos:incident:${incidentId}`, 'sos:contact', {
       incidentId,
       notified: contacts.length,
     });
@@ -196,7 +196,7 @@ export class SosNotificationService {
       metadata: meta ?? {},
     });
 
-    getSocketGateway()?.emitToAdmin('admin:sos:alert', {
+    emitAdminRealtime('admin:sos:alert', {
       incidentId: incident.id,
       incidentNumber: incident.incidentNumber,
       triggeredByRole: incident.triggeredByRole,

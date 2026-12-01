@@ -1,6 +1,6 @@
 import { prisma } from '../../../config/database';
 import { AppError } from '../../../common/errors/AppError';
-import { getSocketGateway } from '../../../config/socket';
+import { emitRealtime } from '../../../config/realtime';
 
 /**
  * Fare quote lifecycle helpers (CREATED/ACTIVE → ACCEPTED|EXPIRED|CANCELLED|SUPERSEDED).
@@ -22,7 +22,7 @@ export class FareQuoteService {
         data: { status: 'EXPIRED' },
         include: { breakdown: true, ride: true },
       });
-      getSocketGateway()?.emitToCustomer(customerId, 'pricing:quote:expired', {
+      emitRealtime({ customerId }, 'pricing:quote:expired', {
         quoteId: expired.id,
         expiresAt: expired.expiresAt.toISOString(),
       });

@@ -7,7 +7,13 @@ import { createApp } from './app';
 import { initSocketGateway, getSocketGateway } from './config/socket';
 
 async function bootstrap(): Promise<void> {
-  loadEnv();
+  const config = loadEnv();
+
+  if (config.APP_ROLE && config.APP_ROLE !== 'api') {
+    throw new Error(
+      `APP_ROLE=${config.APP_ROLE} is not valid for the API entrypoint (expected api or unset)`,
+    );
+  }
 
   await connectDatabase();
   await connectRedis();
@@ -17,14 +23,16 @@ async function bootstrap(): Promise<void> {
   initSocketGateway(httpServer);
 
   const port = env().PORT;
-  // Bind all interfaces so physical devices on the LAN can reach the API
-  // (localhost-only would break Expo Go OTP / live calls on a phone).
+  let shuttingDown = false;
+
   httpServer.listen(port, '0.0.0.0', () => {
     logger.info(
       {
         port,
         host: '0.0.0.0',
         env: env().NODE_ENV,
+        role: env().APP_ROLE ?? 'api',
+        version: env().DEPLOYMENT_VERSION || undefined,
         docs: `${env().API_BASE_URL}/docs`,
       },
       'FLYT API server started',
@@ -32,7 +40,11 @@ async function bootstrap(): Promise<void> {
   });
 
   const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, 'Graceful shutdown initiated');
+
+    // Stop accepting new HTTP connections; in-flight requests can finish.
     httpServer.close(async () => {
       try {
         await getSocketGateway()?.close();

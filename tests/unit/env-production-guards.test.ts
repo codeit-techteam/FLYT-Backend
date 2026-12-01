@@ -8,6 +8,14 @@ const base = {
   JWT_REFRESH_SECRET: 'y'.repeat(32),
 };
 
+const productionReady = {
+  API_BASE_URL: 'https://flyt-api.example',
+  ADMIN_APP_URL: 'https://admin.flyt.example',
+  DATABASE_URL: 'postgresql://u:p@db.example:5432/flyt?sslmode=require',
+  REDIS_URL: 'rediss://:secret@cache.example:10000',
+  CORS_ORIGINS: 'https://app.flyt.example,https://admin.flyt.example',
+};
+
 describe('production env guards', () => {
   afterEach(() => {
     // Reset cached env between cases
@@ -23,6 +31,7 @@ describe('production env guards', () => {
     expect(() =>
       loadEnv({
         ...base,
+        ...productionReady,
         NODE_ENV: 'production',
         OTP_PROVIDER: 'development',
         MAPS_PROVIDER: 'google',
@@ -35,6 +44,7 @@ describe('production env guards', () => {
     expect(() =>
       loadEnv({
         ...base,
+        ...productionReady,
         NODE_ENV: 'production',
         OTP_PROVIDER: 'msg91',
         MSG91_AUTH_KEY: 'msg',
@@ -47,6 +57,7 @@ describe('production env guards', () => {
     expect(() =>
       loadEnv({
         ...base,
+        ...productionReady,
         NODE_ENV: 'production',
         OTP_PROVIDER: 'msg91',
         MSG91_AUTH_KEY: 'msg',
@@ -55,5 +66,97 @@ describe('production env guards', () => {
         GOOGLE_MAPS_API_KEY: '',
       } as NodeJS.ProcessEnv),
     ).toThrow(/GOOGLE_MAPS/);
+  });
+
+  it('rejects localhost CORS origins in production', () => {
+    expect(() =>
+      loadEnv({
+        ...base,
+        ...productionReady,
+        NODE_ENV: 'production',
+        OTP_PROVIDER: 'msg91',
+        MSG91_AUTH_KEY: 'msg',
+        MAPS_PROVIDER: 'google',
+        GOOGLE_MAPS_SERVER_API_KEY: 'key',
+        CORS_ORIGINS: 'http://localhost:3000',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/CORS_ORIGINS/);
+  });
+
+  it('rejects localhost and non-https public URLs in production', () => {
+    expect(() =>
+      loadEnv({
+        ...base,
+        ...productionReady,
+        NODE_ENV: 'production',
+        OTP_PROVIDER: 'msg91',
+        MSG91_AUTH_KEY: 'msg',
+        MAPS_PROVIDER: 'google',
+        GOOGLE_MAPS_SERVER_API_KEY: 'key',
+        API_BASE_URL: 'http://localhost:5000',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/API_BASE_URL/);
+  });
+
+  it('rejects plaintext Redis in production', () => {
+    expect(() =>
+      loadEnv({
+        ...base,
+        ...productionReady,
+        NODE_ENV: 'production',
+        OTP_PROVIDER: 'msg91',
+        MSG91_AUTH_KEY: 'msg',
+        MAPS_PROVIDER: 'google',
+        GOOGLE_MAPS_SERVER_API_KEY: 'key',
+        REDIS_URL: 'redis://localhost:6379',
+        REDIS_TLS: 'false',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/Redis/);
+  });
+
+  it('rejects Redis URLs without an explicit port in production', () => {
+    expect(() =>
+      loadEnv({
+        ...base,
+        ...productionReady,
+        NODE_ENV: 'production',
+        OTP_PROVIDER: 'msg91',
+        MSG91_AUTH_KEY: 'msg',
+        MAPS_PROVIDER: 'google',
+        GOOGLE_MAPS_SERVER_API_KEY: 'key',
+        REDIS_URL: 'rediss://:secret@cache.example',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/port/);
+  });
+
+  it('rejects Redis without a password in production', () => {
+    expect(() =>
+      loadEnv({
+        ...base,
+        ...productionReady,
+        NODE_ENV: 'production',
+        OTP_PROVIDER: 'msg91',
+        MSG91_AUTH_KEY: 'msg',
+        MAPS_PROVIDER: 'google',
+        GOOGLE_MAPS_SERVER_API_KEY: 'key',
+        REDIS_URL: 'rediss://cache.example:10000',
+        REDIS_PASSWORD: '',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/password/i);
+  });
+
+  it('rejects a database URL without TLS in production', () => {
+    expect(() =>
+      loadEnv({
+        ...base,
+        ...productionReady,
+        NODE_ENV: 'production',
+        OTP_PROVIDER: 'msg91',
+        MSG91_AUTH_KEY: 'msg',
+        MAPS_PROVIDER: 'google',
+        GOOGLE_MAPS_SERVER_API_KEY: 'key',
+        DATABASE_URL: 'postgresql://u:p@db.example:5432/flyt',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/DATABASE_URL/);
   });
 });

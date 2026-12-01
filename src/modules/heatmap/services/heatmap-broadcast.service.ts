@@ -1,5 +1,5 @@
-import { getSocketGateway } from '../../../config/socket';
 import { logger } from '../../../config/logger';
+import { emitRoomRealtime } from '../../../config/realtime';
 import { getHeatmapConfig } from '../heatmap.config';
 import { HEATMAP_ROOMS } from '../heatmap.constants';
 import type { HeatmapCellPayload, HeatmapUpdatePayload } from '../heatmap.types';
@@ -42,9 +42,6 @@ export class HeatmapBroadcastService {
     const batch = Array.from(this.queue.values());
     this.queue.clear();
 
-    const gateway = getSocketGateway();
-    if (!gateway) return;
-
     const byChannel = new Map<string, QueuedUpdate[]>();
     for (const item of batch) {
       const channel = `${item.cityId}:${item.categoryId}`;
@@ -72,13 +69,13 @@ export class HeatmapBroadcastService {
         })),
       };
 
-      gateway.emitToRoom(
+      emitRoomRealtime(
         HEATMAP_ROOMS.cityCategory(first.cityId, first.categoryId),
         'heatmap:update',
         payload,
       );
-      gateway.emitToRoom(HEATMAP_ROOMS.city(first.cityId), 'heatmap:update', payload);
-      gateway.emitToRoom(HEATMAP_ROOMS.admin(), 'admin:heatmap:update', payload);
+      emitRoomRealtime(HEATMAP_ROOMS.city(first.cityId), 'heatmap:update', payload);
+      emitRoomRealtime(HEATMAP_ROOMS.admin(), 'admin:heatmap:update', payload);
       await heatmapCacheService.incrMetric('broadcasts');
     }
 
@@ -86,8 +83,6 @@ export class HeatmapBroadcastService {
   }
 
   emitStale(cityId: string, categoryId: string | null): void {
-    const gateway = getSocketGateway();
-    if (!gateway) return;
     const payload = {
       type: 'heatmap:stale',
       cityId,
@@ -95,11 +90,11 @@ export class HeatmapBroadcastService {
       updatedAt: new Date().toISOString(),
     };
     if (categoryId) {
-      gateway.emitToRoom(HEATMAP_ROOMS.cityCategory(cityId, categoryId), 'heatmap:stale', payload);
+      emitRoomRealtime(HEATMAP_ROOMS.cityCategory(cityId, categoryId), 'heatmap:stale', payload);
     } else {
-      gateway.emitToRoom(HEATMAP_ROOMS.city(cityId), 'heatmap:stale', payload);
+      emitRoomRealtime(HEATMAP_ROOMS.city(cityId), 'heatmap:stale', payload);
     }
-    gateway.emitToRoom(HEATMAP_ROOMS.admin(), 'admin:heatmap:update', payload);
+    emitRoomRealtime(HEATMAP_ROOMS.admin(), 'admin:heatmap:update', payload);
   }
 
   emitConfigurationUpdate(input: {
@@ -111,8 +106,6 @@ export class HeatmapBroadcastService {
     version: number;
     configId: string | null;
   }): void {
-    const gateway = getSocketGateway();
-    if (!gateway) return;
     const payload = {
       type: 'heatmap:config.updated',
       scope: input.scope,
@@ -123,11 +116,11 @@ export class HeatmapBroadcastService {
       version: input.version,
       updatedAt: new Date().toISOString(),
     };
-    gateway.emitToRoom(HEATMAP_ROOMS.admin(), 'heatmap:config.updated', payload);
-    gateway.emitToRoom(HEATMAP_ROOMS.admin(), 'admin:heatmap:configuration:update', payload);
+    emitRoomRealtime(HEATMAP_ROOMS.admin(), 'heatmap:config.updated', payload);
+    emitRoomRealtime(HEATMAP_ROOMS.admin(), 'admin:heatmap:configuration:update', payload);
     if (input.cityId) {
-      gateway.emitToRoom(HEATMAP_ROOMS.city(input.cityId), 'heatmap:config.updated', payload);
-      gateway.emitToRoom(HEATMAP_ROOMS.city(input.cityId), 'admin:heatmap:configuration:update', payload);
+      emitRoomRealtime(HEATMAP_ROOMS.city(input.cityId), 'heatmap:config.updated', payload);
+      emitRoomRealtime(HEATMAP_ROOMS.city(input.cityId), 'admin:heatmap:configuration:update', payload);
     }
   }
 }

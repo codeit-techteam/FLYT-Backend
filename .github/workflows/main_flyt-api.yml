@@ -1,0 +1,24 @@
+# Retired Azure Portal workflow.
+# The generated workflow failed in the build job: `npm test` executed integration
+# tests that import the API without DATABASE_URL, REDIS_URL, or JWT secrets.
+# It also targeted Node 26 and uploaded the whole repository.
+# Use Deploy API (flyt-api): .github/workflows/deploy-api.yml
+name: Retired — flyt-api portal workflow
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  retired:
+    name: Retired
+    runs-on: ubuntu-latest
+    steps:
+      - name: Do not deploy
+        run: |
+          echo "This Azure Portal workflow is retired and does not deploy."
+          echo "Run: Deploy API (flyt-api)"
+          echo "File: .github/workflows/deploy-api.yml"
+          exit 1

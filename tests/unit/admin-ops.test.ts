@@ -266,8 +266,8 @@ describe('AdminService operational aggregations', () => {
     expect(live.counts.activeRides).toBe(1);
     expect(live.counts.searching).toBe(1);
     expect(live.rides[0]?.pickupLat).toBe(17.4);
-    // Tied to LOCATION_STALE_SECONDS (default 60) — not a hardcoded 90s window.
-    expect(live.gpsStaleAfterSeconds).toBe(60);
+    // Tied to LOCATION_STALE_SECONDS (env default) — not a hardcoded 90s window.
+    expect(live.gpsStaleAfterSeconds).toBe(120);
     expect(live.byZone).toEqual([]);
   });
 
@@ -316,6 +316,7 @@ describe('AdminService operational aggregations', () => {
   });
 
   it('lists pricing configurations with numeric fares', async () => {
+    const now = new Date();
     pricingFindMany.mockResolvedValue([
       {
         id: 'pc-1',
@@ -328,10 +329,15 @@ describe('AdminService operational aggregations', () => {
         commissionPercent: 20,
         isActive: true,
         currency: 'INR',
+        version: 1,
+        cityId: null,
+        effectiveFrom: now,
+        effectiveTo: null,
+        createdAt: now,
         serviceCategory: { id: 'sc', code: 'AUTO', name: 'Auto' },
         vehicleCategory: { id: 'vc', code: 'AUTO', name: 'Auto' },
         zone: null,
-        updatedAt: new Date(),
+        updatedAt: now,
       },
     ]);
     const rows = await adminService.listPricingConfigurations();

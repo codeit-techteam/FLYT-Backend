@@ -149,7 +149,12 @@ describe('DispatchService offer claim', () => {
     mockTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
       const tx = {
         ride: { updateMany: mockRideUpdateMany },
-        rideOffer: { count: mockOfferCount, create: mockOfferCreate },
+        rideOffer: {
+          count: mockOfferCount,
+          create: mockOfferCreate,
+          findUnique: vi.fn().mockResolvedValue(null),
+          update: vi.fn(),
+        },
         rideEvent: { create: mockRideEventCreate },
       };
       mockRideUpdateMany.mockResolvedValue({ count: 1 });
@@ -183,7 +188,12 @@ describe('DispatchService offer claim', () => {
     mockTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
       const tx = {
         ride: { updateMany: mockRideUpdateMany },
-        rideOffer: { count: mockOfferCount, create: mockOfferCreate },
+        rideOffer: {
+          count: mockOfferCount,
+          create: mockOfferCreate,
+          findUnique: vi.fn().mockResolvedValue(null),
+          update: vi.fn(),
+        },
         rideEvent: { create: mockRideEventCreate },
       };
       mockRideUpdateMany.mockResolvedValue({ count: 0 });

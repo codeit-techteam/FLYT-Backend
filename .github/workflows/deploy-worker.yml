@@ -1,0 +1,137 @@
+name: Deploy Worker (flyt-worker)
+
+# Manual only — do not auto-deploy on push. Require GitHub Environment
+# `production` approval (recommended) before this workflow runs.
+on:
+  workflow_dispatch:
+    inputs:
+      skip_smoke:
+        description: 'Skip remote worker smoke checks'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-worker-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  NODE_VERSION: '22'
+  AZURE_WEBAPP_NAME: flyt-worker
+  DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci?schema=public
+  DIRECT_URL: postgresql://ci:ci@127.0.0.1:5432/ci?schema=public
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy flyt-worker
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run prisma:generate
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test:ci -- tests/unit
+        env:
+          NODE_ENV: test
+          APP_ROLE: worker
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/flyt_ci?schema=public
+          DIRECT_URL: postgresql://ci:ci@127.0.0.1:5432/flyt_ci?schema=public
+          REDIS_URL: redis://127.0.0.1:6379
+          JWT_ACCESS_SECRET: ci-only-access-secret-at-least-32-characters-long
+          JWT_REFRESH_SECRET: ci-only-refresh-secret-at-least-32-characters-long
+          OTP_PROVIDER: development
+          MAPS_PROVIDER: development
+          PAYMENT_PROVIDER: development
+          PUSH_PROVIDER: development
+          STORAGE_PROVIDER: development
+
+      - name: Build
+        run: npm run build
+
+      - name: Package worker artifact
+        run: bash scripts/package-azure-artifact.sh worker
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Azure Web App (production slot)
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          slot-name: Production
+          package: flyt-worker.zip
+
+      - name: Configure worker startup command
+        run: |
+          set -euo pipefail
+          RG="$(az resource list --name flyt-worker --resource-type Microsoft.Web/sites --query "[0].resourceGroup" -o tsv)"
+          if [ -z "${RG}" ]; then
+            echo "Could not resolve the resource group for flyt-worker."
+            echo "The OIDC identity needs read access to Microsoft.Web/sites/flyt-worker."
+            exit 1
+          fi
+          echo "Resource group: ${RG}"
+          az webapp config set \
+            --resource-group "${RG}" \
+            --name flyt-worker \
+            --startup-file "node dist/workers/index.js" \
+            --output none
+          az webapp config appsettings set \
+            --resource-group "${RG}" \
+            --name flyt-worker \
+            --settings \
+              APP_ROLE=worker \
+              SCM_DO_BUILD_DURING_DEPLOYMENT=false \
+              ENABLE_ORYX_BUILD=false \
+              DEPLOYMENT_VERSION="${GITHUB_SHA}" \
+            --output none
+          CMD="$(az webapp config show --resource-group "${RG}" --name flyt-worker --query appCommandLine -o tsv)"
+          echo "Startup command: ${CMD}"
+          if [ "${CMD}" != "node dist/workers/index.js" ]; then
+            echo "Worker startup command was not applied"
+            exit 1
+          fi
+
+      - name: Worker smoke tests
+        env:
+          SMOKE_WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL || secrets.WORKER_BASE_URL }}
+          SKIP_SMOKE: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_smoke }}
+        run: |
+          set -euo pipefail
+          if [ "${SKIP_SMOKE}" = "true" ]; then
+            echo "Worker smoke skipped by workflow input."
+            exit 0
+          fi
+          if [ -z "${SMOKE_WORKER_BASE_URL}" ]; then
+            echo "WORKER_BASE_URL is not set. Skipping GitHub-hosted worker smoke."
+            echo "Do not make flyt-worker public only so this job can reach it."
+            echo "From a host inside the production VNet, request GET /health and expect 200."
+            echo "Or stream logs: az webapp log tail --name flyt-worker --resource-group <resource-group>"
+            exit 0
+          fi
+          node scripts/smoke-worker.mjs

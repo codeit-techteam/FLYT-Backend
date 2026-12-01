@@ -1,0 +1,133 @@
+name: Production Database Migrate
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type migrate-production to confirm'
+        required: true
+        type: string
+      acknowledge_destructive:
+        description: 'If the safety scan reports destructive SQL, type acknowledge-destructive-sql after review. Otherwise leave empty.'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: production-database-migrate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    name: prisma migrate deploy
+    runs-on: ${{ vars.MIGRATION_RUNNER || 'ubuntu-latest' }}
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - name: Confirm production target
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "${CONFIRM}" != "migrate-production" ]; then
+            echo "Refusing to migrate. Confirmation must be exactly migrate-production."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Scan migrations for destructive SQL
+        env:
+          MIGRATION_DESTRUCTIVE_ACK: ${{ inputs.acknowledge_destructive }}
+        run: node scripts/check-migration-safety.mjs
+
+      - name: Generate Prisma Client
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DATABASE_URL}" ]; then
+            echo "DATABASE_URL is required on the production GitHub environment."
+            exit 1
+          fi
+          if [ -z "${DIRECT_URL}" ]; then
+            export DIRECT_URL="${DATABASE_URL}"
+          fi
+          npm run prisma:generate
+
+      - name: Verify migration files
+        run: |
+          set -euo pipefail
+          test -f prisma/migrations/migration_lock.toml
+          grep -q 'provider = "postgresql"' prisma/migrations/migration_lock.toml
+          count="$(find prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+          echo "Migration directories: ${count}"
+          test "${count}" -gt 0
+          echo "Migration files verified. SQL contents are not printed."
+
+      - name: Verify required PostgreSQL extensions (read-only)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DIRECT_URL}" ]; then
+            export DIRECT_URL="${DATABASE_URL}"
+          fi
+          node scripts/check-postgres-extensions.mjs
+
+      - name: Migration status (before)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DIRECT_URL}" ]; then
+            export DIRECT_URL="${DATABASE_URL}"
+          fi
+          set +e
+          npm run prisma:migrate:status
+          status=$?
+          set -e
+          echo "prisma migrate status exit code: ${status}"
+          echo "Pending migrations make this command exit 1. prisma migrate deploy applies them next."
+
+      - name: Apply migrations (prisma migrate deploy)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DIRECT_URL}" ]; then
+            export DIRECT_URL="${DATABASE_URL}"
+          fi
+          npm run prisma:migrate:deploy
+
+      - name: Migration status (after)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DIRECT_URL}" ]; then
+            export DIRECT_URL="${DATABASE_URL}"
+          fi
+          npm run prisma:migrate:status
+
+      - name: Summary
+        run: |
+          echo "Production migrations applied."
+          echo "Startup paths do not run migrations."

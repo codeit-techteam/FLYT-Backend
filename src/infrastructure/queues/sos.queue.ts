@@ -1,5 +1,5 @@
 import { Queue } from 'bullmq';
-import { getBullConnection } from './connection';
+import { getBullConnection, withBullPrefix } from './connection';
 import type { SosJobName } from '../../modules/sos/sos.types';
 
 export const SOS_QUEUE = 'sos-jobs';
@@ -8,15 +8,18 @@ let sosQueue: Queue | null = null;
 
 export function getSosQueue(): Queue {
   if (!sosQueue) {
-    sosQueue = new Queue(SOS_QUEUE, {
-      connection: getBullConnection(),
-      defaultJobOptions: {
-        removeOnComplete: 2000,
-        removeOnFail: 5000,
-        attempts: 5,
-        backoff: { type: 'exponential', delay: 2000 },
-      },
-    });
+    sosQueue = new Queue(
+      SOS_QUEUE,
+      withBullPrefix({
+        connection: getBullConnection(),
+        defaultJobOptions: {
+          removeOnComplete: 2000,
+          removeOnFail: 5000,
+          attempts: 5,
+          backoff: { type: 'exponential', delay: 2000 },
+        },
+      }),
+    );
   }
   return sosQueue;
 }

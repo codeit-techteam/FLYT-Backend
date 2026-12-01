@@ -29,6 +29,7 @@ import { pricingAdminRouter, pricingRouter } from '../modules/pricing/pricing.ro
 import { mapsRouter } from '../modules/maps/maps.routes';
 import { devicesRouter } from '../modules/devices/devices.routes';
 import { serviceAreasAdminRouter } from '../modules/service-areas/service-areas.routes';
+import { env } from '../config/env';
 import { checkDatabaseHealth } from '../config/database';
 import { checkRedisHealth } from '../config/redis';
 import { checkQueueHealth } from '../infrastructure/queues/health';
@@ -89,20 +90,35 @@ apiRouter.use('/service-categories', serviceCategoriesRouter);
 
 export const healthRouter = Router();
 
-healthRouter.get('/health', async (_req, res) => {
+function deploymentMeta() {
+  return {
+    role: env().APP_ROLE || 'api',
+    version: env().DEPLOYMENT_VERSION || process.env.GITHUB_SHA || undefined,
+    env: env().NODE_ENV,
+  };
+}
+
+async function readinessPayload() {
   const [db, redis, queues] = await Promise.all([
     checkDatabaseHealth(),
     checkRedisHealth(),
     checkQueueHealth(),
   ]);
+  const ready = Boolean(db && redis);
+  return { ready, db, redis, queues };
+}
+
+healthRouter.get('/health', async (_req, res) => {
+  const { ready, db, redis, queues } = await readinessPayload();
   const queuesOk = queues.rideQueue && queues.notificationQueue;
-  const status = db && redis ? (queuesOk ? 'ok' : 'degraded') : 'unhealthy';
-  res.status(db && redis ? 200 : 503).json({
+  const status = ready ? (queuesOk ? 'ok' : 'degraded') : 'unhealthy';
+  res.status(ready ? 200 : 503).json({
     success: true,
     data: {
       status,
       uptime: process.uptime(),
       timestamp: new Date().toISOString(),
+      ...deploymentMeta(),
       checks: {
         database: db,
         redis,
@@ -117,17 +133,13 @@ healthRouter.get('/health', async (_req, res) => {
   });
 });
 
-healthRouter.get('/ready', async (_req, res) => {
-  const [db, redis, queues] = await Promise.all([
-    checkDatabaseHealth(),
-    checkRedisHealth(),
-    checkQueueHealth(),
-  ]);
-  if (!db || !redis) {
+async function readyHandler(_req: import('express').Request, res: import('express').Response) {
+  const { ready, db, redis, queues } = await readinessPayload();
+  if (!ready) {
     res.status(503).json({
       success: false,
       error: { code: 'NOT_READY', message: 'Dependencies not ready' },
-      data: { database: db, redis, queues: queues.rideQueue },
+      data: { database: db, redis, queues: queues.rideQueue, ...deploymentMeta() },
     });
     return;
   }
@@ -135,6 +147,7 @@ healthRouter.get('/ready', async (_req, res) => {
     success: true,
     data: {
       ready: true,
+      ...deploymentMeta(),
       queues: {
         ride: queues.rideQueue,
         notification: queues.notificationQueue,
@@ -142,8 +155,17 @@ healthRouter.get('/ready', async (_req, res) => {
       },
     },
   });
-});
+}
 
-healthRouter.get('/live', (_req, res) => {
-  res.json({ success: true, data: { live: true } });
-});
+function liveHandler(_req: import('express').Request, res: import('express').Response) {
+  res.json({
+    success: true,
+    data: { live: true, ...deploymentMeta() },
+  });
+}
+
+healthRouter.get('/ready', readyHandler);
+healthRouter.get('/live', liveHandler);
+/** Azure App Service Health Check path aliases */
+healthRouter.get('/health/ready', readyHandler);
+healthRouter.get('/health/live', liveHandler);

@@ -6,11 +6,34 @@ const envSchema = z.object({
   API_BASE_URL: z.string().url().default('http://localhost:5000'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
 
+  /**
+   * Process role for Azure App Service separation.
+   * - api: Express + Socket.IO (flyt-api)
+   * - worker: BullMQ processors + minimal health HTTP (flyt-worker)
+   * Empty/unset is allowed for local single-process usage of the matching entrypoint.
+   */
+  APP_ROLE: z.enum(['api', 'worker']).optional(),
+  /** Optional deploy identifier (Git SHA / build id) for logs and health. */
+  DEPLOYMENT_VERSION: z.string().optional().default(''),
+
   DATABASE_URL: z.string().min(1),
   DIRECT_URL: z.string().min(1).optional(),
 
   REDIS_URL: z.string().min(1),
   REDIS_PASSWORD: z.string().optional(),
+  /**
+   * Force TLS for Redis even when URL uses redis:// (some Azure portals emit non-rediss URLs).
+   * Automatically true when REDIS_URL protocol is rediss:.
+   */
+  REDIS_TLS: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === 'true')),
+
+  /** BullMQ worker concurrency per queue processor (flyt-worker). */
+  WORKER_CONCURRENCY: z.coerce.number().int().positive().default(5),
+  /** Optional BullMQ key prefix — leave empty for backward-compatible queue names. */
+  BULLMQ_PREFIX: z.string().optional().default(''),
 
   JWT_ACCESS_SECRET: z.string().min(32),
   JWT_REFRESH_SECRET: z.string().min(32),
@@ -235,6 +258,22 @@ const envSchema = z.object({
 
 export type Env = z.infer<typeof envSchema>;
 
+function assertPublicHttps(value: string, name: string): void {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid https URL in production`);
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    throw new Error(`${name} must use https in production`);
+  }
+  const host = parsedUrl.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+    throw new Error(`${name} must not use localhost in production`);
+  }
+}
+
 let cachedEnv: Env | null = null;
 
 export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
@@ -278,6 +317,51 @@ export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
     }
     if (parsed.data.MATCHING_RADIUS_METERS > parsed.data.MATCH_MAX_RADIUS_METERS) {
       throw new Error('MATCHING_RADIUS_METERS must be <= MATCH_MAX_RADIUS_METERS');
+    }
+    if (parsed.data.CORS_ORIGINS.includes('*')) {
+      throw new Error('CORS_ORIGINS must not use wildcard (*) in production');
+    }
+    if (
+      parsed.data.CORS_ORIGINS.split(',')
+        .map((o) => o.trim())
+        .some((o) => o.includes('localhost') || o.includes('127.0.0.1'))
+    ) {
+      throw new Error('CORS_ORIGINS must not include localhost in production');
+    }
+
+    assertPublicHttps(parsed.data.API_BASE_URL, 'API_BASE_URL');
+    assertPublicHttps(parsed.data.ADMIN_APP_URL, 'ADMIN_APP_URL');
+
+    const redisTls =
+      parsed.data.REDIS_TLS === true || parsed.data.REDIS_URL.startsWith('rediss://');
+    if (!redisTls) {
+      throw new Error('Production Redis must use rediss:// or REDIS_TLS=true');
+    }
+    try {
+      const redisUrl = new URL(parsed.data.REDIS_URL);
+      if (!redisUrl.port) {
+        throw new Error(
+          'REDIS_URL must include an explicit port in production (Azure Cache for Redis: 6380; Azure Managed Redis: often 10000)',
+        );
+      }
+      if (!redisUrl.password && !parsed.data.REDIS_PASSWORD) {
+        throw new Error('Production Redis requires a password in REDIS_URL or REDIS_PASSWORD');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('REDIS_URL')) throw err;
+      if (err instanceof Error && err.message.startsWith('Production Redis')) throw err;
+      throw new Error('REDIS_URL must be a valid URL in production');
+    }
+
+    if (
+      !/[?&]sslmode=(require|verify-ca|verify-full)(?:&|$)/i.test(parsed.data.DATABASE_URL) &&
+      !/[?&]ssl=true(?:&|$)/i.test(parsed.data.DATABASE_URL)
+    ) {
+      throw new Error('DATABASE_URL must enable TLS (sslmode=require or ssl=true) in production');
+    }
+
+    if (raw.VOICE_DEV_AUTO_CONNECT === 'true') {
+      throw new Error('VOICE_DEV_AUTO_CONNECT must not be true in production');
     }
   }
 

@@ -1,5 +1,5 @@
 import { Queue } from 'bullmq';
-import { getBullConnection } from './connection';
+import { getBullConnection, withBullPrefix } from './connection';
 
 export const HEATMAP_QUEUE = 'heatmap-jobs';
 
@@ -7,15 +7,18 @@ let heatmapQueue: Queue | null = null;
 
 export function getHeatmapQueue(): Queue {
   if (!heatmapQueue) {
-    heatmapQueue = new Queue(HEATMAP_QUEUE, {
-      connection: getBullConnection(),
-      defaultJobOptions: {
-        removeOnComplete: 500,
-        removeOnFail: 2000,
-        attempts: 2,
-        backoff: { type: 'exponential', delay: 1500 },
-      },
-    });
+    heatmapQueue = new Queue(
+      HEATMAP_QUEUE,
+      withBullPrefix({
+        connection: getBullConnection(),
+        defaultJobOptions: {
+          removeOnComplete: 500,
+          removeOnFail: 2000,
+          attempts: 2,
+          backoff: { type: 'exponential', delay: 1500 },
+        },
+      }),
+    );
   }
   return heatmapQueue;
 }

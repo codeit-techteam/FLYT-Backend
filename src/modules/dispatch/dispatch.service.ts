@@ -15,7 +15,6 @@ import {
   searchTimeoutSecondsForMode,
 } from '../matching/silverDispatch';
 import { locationsService } from '../locations/locations.service';
-import { getSocketGateway } from '../../config/socket';
 import { emitRealtime } from '../../config/realtime';
 import { enqueueOfferExpiry } from '../../infrastructure/queues/ride.queue';
 import { logger } from '../../config/logger';
@@ -755,8 +754,7 @@ export class DispatchService {
 
       // Emit outside transaction via setImmediate to avoid holding locks
       setImmediate(() => {
-        const gateway = getSocketGateway();
-        gateway?.emitToCustomer(offer.ride.customerId, 'customer:pilot:assigned', {
+        emitRealtime({ customerId: offer.ride.customerId }, 'customer:pilot:assigned', {
           rideId: offer.rideId,
           pilot: {
             id: pilotRow.id,
@@ -772,11 +770,11 @@ export class DispatchService {
           at: new Date().toISOString(),
           pilotId,
         };
-        gateway?.emitToCustomer(offer.ride.customerId, 'customer:ride:status', statusPayload);
-        gateway?.emitToRide(offer.rideId, 'ride:status_updated', statusPayload);
-        gateway?.emitToRide(offer.rideId, 'ride:assigned', statusPayload);
-        gateway?.emitToPilot(pilotId, 'pilot:ride:accepted', { rideId: offer.rideId, offerId });
-        gateway?.emitToAdmin('admin:ride:update', {
+        emitRealtime({ customerId: offer.ride.customerId }, 'customer:ride:status', statusPayload);
+        emitRealtime({ rideId: offer.rideId }, 'ride:status_updated', statusPayload);
+        emitRealtime({ rideId: offer.rideId }, 'ride:assigned', statusPayload);
+        emitRealtime({ pilotId }, 'pilot:ride:accepted', { rideId: offer.rideId, offerId });
+        emitRealtime({ admin: true }, 'admin:ride:update', {
           rideId: offer.rideId,
           status: RideStatus.ACCEPTED,
           pilotId,

@@ -1,5 +1,5 @@
 import { Queue } from 'bullmq';
-import { getBullConnection } from './connection';
+import { getBullConnection, withBullPrefix } from './connection';
 import { env } from '../../config/env';
 
 export const SURGE_QUEUE = 'surge-pricing-jobs';
@@ -8,15 +8,18 @@ let surgeQueue: Queue | null = null;
 
 export function getSurgeQueue(): Queue {
   if (!surgeQueue) {
-    surgeQueue = new Queue(SURGE_QUEUE, {
-      connection: getBullConnection(),
-      defaultJobOptions: {
-        removeOnComplete: 500,
-        removeOnFail: 2000,
-        attempts: 2,
-        backoff: { type: 'exponential', delay: 1500 },
-      },
-    });
+    surgeQueue = new Queue(
+      SURGE_QUEUE,
+      withBullPrefix({
+        connection: getBullConnection(),
+        defaultJobOptions: {
+          removeOnComplete: 500,
+          removeOnFail: 2000,
+          attempts: 2,
+          backoff: { type: 'exponential', delay: 1500 },
+        },
+      }),
+    );
   }
   return surgeQueue;
 }

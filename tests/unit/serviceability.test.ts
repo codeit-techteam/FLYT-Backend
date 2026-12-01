@@ -51,6 +51,11 @@ describe('service area', () => {
       MSG91_AUTH_KEY: 'test-msg91',
       MAPS_PROVIDER: 'google',
       GOOGLE_MAPS_SERVER_API_KEY: 'test-maps-key',
+      CORS_ORIGINS: 'https://app.flyt.example',
+      API_BASE_URL: 'https://flyt-api.example',
+      ADMIN_APP_URL: 'https://admin.flyt.example',
+      DATABASE_URL: 'postgresql://flyt:flyt@db.example:5432/flyt_db?sslmode=require',
+      REDIS_URL: 'rediss://:secret@cache.example:10000',
     });
     expect(serviceAreaEnforced()).toBe(true);
     expect(checkServiceability(CHENNAI.lat, CHENNAI.lng).serviceable).toBe(false);

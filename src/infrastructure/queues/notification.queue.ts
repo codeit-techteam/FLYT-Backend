@@ -2,7 +2,7 @@ import { Queue } from 'bullmq';
 import { createHash } from 'crypto';
 import { prisma } from '../../config/database';
 import { logger } from '../../config/logger';
-import { getBullConnection } from './connection';
+import { getBullConnection, withBullPrefix } from './connection';
 
 export const NOTIFICATION_QUEUE = 'notification-jobs';
 
@@ -10,15 +10,18 @@ let notificationQueue: Queue | null = null;
 
 export function getNotificationQueue(): Queue {
   if (!notificationQueue) {
-    notificationQueue = new Queue(NOTIFICATION_QUEUE, {
-      connection: getBullConnection(),
-      defaultJobOptions: {
-        removeOnComplete: 1000,
-        removeOnFail: 5000,
-        attempts: 5,
-        backoff: { type: 'exponential', delay: 2000 },
-      },
-    });
+    notificationQueue = new Queue(
+      NOTIFICATION_QUEUE,
+      withBullPrefix({
+        connection: getBullConnection(),
+        defaultJobOptions: {
+          removeOnComplete: 1000,
+          removeOnFail: 5000,
+          attempts: 5,
+          backoff: { type: 'exponential', delay: 2000 },
+        },
+      }),
+    );
   }
   return notificationQueue;
 }
