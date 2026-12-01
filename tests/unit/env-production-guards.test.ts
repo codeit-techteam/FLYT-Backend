@@ -27,6 +27,31 @@ describe('production env guards', () => {
     } as NodeJS.ProcessEnv);
   });
 
+  it('requires DATABASE_URL, REDIS_URL, and JWT secrets at all times', () => {
+    expect(() =>
+      loadEnv({ ...base, DATABASE_URL: '' } as NodeJS.ProcessEnv),
+    ).toThrow(/DATABASE_URL/);
+    expect(() =>
+      loadEnv({ ...base, REDIS_URL: '' } as NodeJS.ProcessEnv),
+    ).toThrow(/REDIS_URL/);
+    expect(() =>
+      loadEnv({ ...base, JWT_ACCESS_SECRET: 'short' } as NodeJS.ProcessEnv),
+    ).toThrow(/JWT_ACCESS_SECRET/);
+    expect(() =>
+      loadEnv({ ...base, JWT_REFRESH_SECRET: 'short' } as NodeJS.ProcessEnv),
+    ).toThrow(/JWT_REFRESH_SECRET/);
+  });
+
+  it('accepts api and worker APP_ROLE and rejects unknown roles', () => {
+    expect(loadEnv({ ...base, APP_ROLE: 'api' } as NodeJS.ProcessEnv).APP_ROLE).toBe('api');
+    expect(loadEnv({ ...base, APP_ROLE: 'worker' } as NodeJS.ProcessEnv).APP_ROLE).toBe(
+      'worker',
+    );
+    expect(() =>
+      loadEnv({ ...base, APP_ROLE: 'web' } as NodeJS.ProcessEnv),
+    ).toThrow(/APP_ROLE/);
+  });
+
   it('rejects development OTP provider in production', () => {
     expect(() =>
       loadEnv({
