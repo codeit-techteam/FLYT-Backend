@@ -79,6 +79,27 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # flyt-worker runs with publicNetworkAccess=Disabled (private Redis via
+      # VNet). OneDeploy/SCM is data-plane and gets 403 Ip Forbidden while
+      # public access is off, so enable it only for the deploy, then restore
+      # Disabled in the final always() step below.
+      - name: Enable worker SCM deploy access (temporary)
+        run: |
+          set -euo pipefail
+          RG="$(az resource list --name flyt-worker --resource-type Microsoft.Web/sites --query "[0].resourceGroup" -o tsv)"
+          if [ -z "${RG}" ]; then
+            echo "Could not resolve the resource group for flyt-worker."
+            exit 1
+          fi
+          echo "AZURE_RG=${RG}" >> "${GITHUB_ENV}"
+          echo "Resource group: ${RG}"
+          az webapp update \
+            --resource-group "${RG}" \
+            --name flyt-worker \
+            --set publicNetworkAccess=Enabled \
+            --output none
+          echo "publicNetworkAccess temporarily Enabled for worker deploy."
+
       - name: Deploy to Azure Web App (production slot)
         uses: azure/webapps-deploy@v3
         with:
@@ -135,3 +156,18 @@ jobs:
             exit 0
           fi
           node scripts/smoke-worker.mjs
+
+      - name: Disable worker public network access (restore)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -z "${AZURE_RG:-}" ]; then
+            echo "AZURE_RG not set (deploy access step did not run); nothing to restore."
+            exit 0
+          fi
+          az webapp update \
+            --resource-group "${AZURE_RG}" \
+            --name flyt-worker \
+            --set publicNetworkAccess=Disabled \
+            --output none
+          echo "publicNetworkAccess restored to Disabled for flyt-worker."

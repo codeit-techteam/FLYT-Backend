@@ -129,4 +129,19 @@ jobs:
             echo "Set the production environment variable or secret API_BASE_URL to the public https host of flyt-api."
             exit 1
           fi
+          # Cold start extracts node_modules and the startup-command step
+          # restarts the app; poll /live until it answers (up to ~5 min)
+          # instead of failing the smoke on the first timeout.
+          for attempt in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${SMOKE_API_BASE_URL}/live" || true)"
+            echo "warm-up attempt ${attempt}: /live -> ${code}"
+            if [ "${code}" = "200" ]; then
+              break
+            fi
+            if [ "${attempt}" = "30" ]; then
+              echo "API did not become live in time for smoke tests."
+              exit 1
+            fi
+            sleep 10
+          done
           node scripts/smoke-api.mjs
