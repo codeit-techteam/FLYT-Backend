@@ -9,7 +9,7 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { AppError } from '../../common/errors/AppError';
 import { splitStorageKey, type BlobHead, type PresignResult, type PresignUploadInput, type StorageProvider } from './types';
-import { ALL_STORAGE_CONTAINERS } from './containers';
+import { ALL_STORAGE_CONTAINERS, STORAGE_CONTAINERS } from './containers';
 
 const DEFAULT_CONTAINER = 'customer-profiles';
 
@@ -73,10 +73,18 @@ export class AzureBlobStorageProvider implements StorageProvider {
 
   async checkHealth(): Promise<boolean> {
     try {
-      // Read-only: proves endpoint reachability + credential/RBAC without mutating anything.
-      await this.client().getProperties();
-      return true;
-    } catch {
+      // Read-only container-level probe: proves endpoint reachability + Managed
+      // Identity credential + RBAC without mutating anything. Container-level
+      // `getProperties` is covered by the `containers/read` action granted by
+      // Storage Blob Data Contributor; the service-level `getProperties` needs
+      // the broader `blobServices/read` action, which that role does not grant.
+      const res = await this.containerClient(STORAGE_CONTAINERS.PILOT_KYC).getProperties();
+      return Boolean(res);
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'Azure Blob Storage health check failed',
+      );
       return false;
     }
   }
