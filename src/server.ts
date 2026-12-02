@@ -5,6 +5,7 @@ import { connectDatabase, disconnectDatabase } from './config/database';
 import { connectRedis, disconnectRedis } from './config/redis';
 import { createApp } from './app';
 import { initSocketGateway, getSocketGateway } from './config/socket';
+import { getStorageProvider } from './infrastructure/storage';
 
 async function bootstrap(): Promise<void> {
   const config = loadEnv();
@@ -37,6 +38,19 @@ async function bootstrap(): Promise<void> {
       },
       'FLYT API server started',
     );
+    // Warm the storage credential path: first-call Managed Identity token
+    // acquisition can exceed the /health probe budget on a cold process, which
+    // made storage report false until the credential cache warmed. Fire and
+    // forget — never blocks or fails startup.
+    void getStorageProvider()
+      .checkHealth()
+      .then((result) =>
+        logger.info(
+          { storageOk: result.ok, ...(result.ok ? {} : { storageError: result.error }) },
+          'Storage health warm-up completed',
+        ),
+      )
+      .catch(() => undefined);
   });
 
   const shutdown = async (signal: string) => {
