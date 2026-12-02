@@ -26,15 +26,20 @@ export async function checkQueueHealth(): Promise<QueueHealth> {
   try {
     const ride = getRideQueue();
     const notification = getNotificationQueue();
-    const [rideCounts, notificationCounts, recovery] = await Promise.all([
+    const [rideCounts, notificationCounts, repeatable] = await Promise.all([
       ride.getJobCounts('waiting', 'delayed', 'active', 'failed'),
       notification.getJobCounts('waiting', 'delayed', 'active', 'failed'),
-      ride.getJob('scheduled-dispatch-recovery'),
+      // Repeatable jobs are stored under generated repeat keys, not under
+      // their custom jobId — getJob('scheduled-dispatch-recovery') never
+      // finds them. Inspect the repeatable registry by name instead.
+      ride.getRepeatableJobs().catch(() => []),
     ]);
 
     result.rideQueue = true;
     result.notificationQueue = true;
-    result.scheduledDispatchRecoveryJob = Boolean(recovery);
+    result.scheduledDispatchRecoveryJob = repeatable.some(
+      (job) => job.name === 'scheduled-dispatch-recovery',
+    );
     result.counts = {
       ride: rideCounts as Record<string, number>,
       notification: notificationCounts as Record<string, number>,
