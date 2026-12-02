@@ -1,0 +1,19 @@
+{
+  "$comment": "FLYT service catalogue TEMPLATE. Category codes/names/capacities only — NO fare values. Business must approve codes and then enter fares in Admin (Pricing > Create configuration) or via POST /admin/pricing-configurations. Apply with: CONFIRM_SERVICE_CATALOGUE_SEED=APPROVED npx tsx scripts/seed-service-catalogue.ts --apply scripts/service-catalogue.template.json",
+  "vehicleCategories": [
+    { "code": "BIKE", "name": "Bike", "description": "Motorbike", "capacity": 1, "sortOrder": 1 },
+    { "code": "AUTO", "name": "Auto", "description": "Auto rickshaw", "capacity": 3, "sortOrder": 2 },
+    { "code": "CAB", "name": "Cab", "description": "Standard cab", "capacity": 4, "sortOrder": 3 },
+    { "code": "MINI", "name": "Mini", "description": "Compact hatchback", "capacity": 4, "sortOrder": 4 },
+    { "code": "SEDAN", "name": "Sedan", "description": "Comfort sedan", "capacity": 4, "sortOrder": 5 },
+    { "code": "SUV", "name": "SUV", "description": "Family SUV", "capacity": 6, "sortOrder": 6 }
+  ],
+  "serviceCategories": [
+    { "code": "BIKE_STANDARD", "name": "Bike", "description": "Beat the traffic, solo rides", "vehicleCategoryCode": "BIKE" },
+    { "code": "AUTO_STANDARD", "name": "Auto", "description": "Doorstep autos, no haggling", "vehicleCategoryCode": "AUTO" },
+    { "code": "CAB_STANDARD", "name": "Cab", "description": "Standard cabs", "vehicleCategoryCode": "CAB" },
+    { "code": "CAB_MINI", "name": "Mini", "description": "Compact AC hatchbacks", "vehicleCategoryCode": "MINI" },
+    { "code": "CAB_SEDAN", "name": "Sedan", "description": "Roomy sedans, extra boot space", "vehicleCategoryCode": "SEDAN" },
+    { "code": "CAB_SUV", "name": "SUV", "description": "Family & group rides", "vehicleCategoryCode": "SUV" }
+  ]
+}

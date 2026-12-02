@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location": { "value": "centralindia" },
+    "vnetName": { "value": "rg-flyt-production-vnet" },
+    "runnerSubnetName": { "value": "flyt-migration-runner-subnet" },
+    "runnerSubnetPrefix": { "value": "10.0.1.128/27" },
+    "privateEndpointsSubnetName": { "value": "flyt-private-endpoints-subnet" },
+    "natGatewayId": { "value": "REPLACE_WITH_EXISTING_NAT_ID_OR_EMPTY__subscriptions/<sub>/resourceGroups/rg-flyt-production/providers/Microsoft.Network/natGateways/flyt-appservice-nat" },
+    "vmName": { "value": "flyt-migration-runner" },
+    "vmSize": { "value": "Standard_B2s_v2" },
+    "vmZone": { "value": "3" },
+    "adminUsername": { "value": "flytrunner" },
+    "adminSshPublicKey": { "value": "ssh-ed25519 REPLACE_WITH_OPERATOR_PUBLIC_KEY_ONLY_NEVER_A_PRIVATE_KEY" },
+    "createPostgresPrivateEndpoint": { "value": false },
+    "deployBastion": { "value": false },
+    "dataCollectionRuleId": { "value": "" }
+  }
+}

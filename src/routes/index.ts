@@ -20,6 +20,7 @@ import {
 } from '../modules/sos/sos.routes';
 import { sosPublicRouter } from '../modules/sos/sos-public.routes';
 import { serviceCategoriesRouter } from '../modules/service-categories/service-categories.routes';
+import { serviceCategoriesAdminRouter } from '../modules/service-categories/service-categories.admin.routes';
 import {
   heatmapAdminRouter,
   heatmapPilotCompatRouter,
@@ -91,6 +92,7 @@ apiRouter.use('/safety-assistance', safetyAssistanceRouter);
 apiRouter.use('/sos', sosRouter);
 apiRouter.use('/public/sos', sosPublicRouter);
 apiRouter.use('/service-categories', serviceCategoriesRouter);
+apiRouter.use('/admin/service-categories', serviceCategoriesAdminRouter);
 
 export const healthRouter = Router();
 

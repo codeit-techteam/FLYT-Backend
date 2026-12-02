@@ -1,0 +1,175 @@
+name: Production Database Migrate (Private Runner)
+
+# Private-runner successor to database-migrate.yml. Differences are deliberate:
+# - runs-on is HARDCODED to the VNet self-hosted runner (no ubuntu-latest
+#   fallback: a GitHub-hosted runner can only reach PostgreSQL publicly, and
+#   needing that is the failure this workflow exists to remove);
+# - a DNS preflight refuses to migrate if the hostname resolves publicly;
+# - ref must be main (or a release/* branch) — self-hosted runners must never
+#   execute untrusted PR / fork code (see SECURITY-CHECKLIST.md).
+# The older database-migrate.yml is kept for hosted-runner history only; do not
+# use it once PostgreSQL public access is disabled. Both workflows share the
+# same concurrency group, so they can never migrate simultaneously.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type migrate-production to confirm'
+        required: true
+        type: string
+      acknowledge_destructive:
+        description: 'If the safety scan reports destructive SQL, type acknowledge-destructive-sql after review + backup. Otherwise leave empty.'
+        required: false
+        type: string
+        default: ''
+
+# Same group as database-migrate.yml: one production migration at a time, ever.
+concurrency:
+  group: production-database-migrate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    name: prisma migrate deploy (private)
+    # self-hosted/linux/x64 are implicit; the two custom labels pin this job to
+    # flyt-migration-runner inside rg-flyt-production-vnet.
+    runs-on: [self-hosted, linux, x64, flyt-production, migration-runner]
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - name: Refuse untrusted refs / wrong event
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] || { echo "workflow_dispatch only"; exit 1; }
+          case "${GITHUB_REF}" in
+            refs/heads/main|refs/heads/release/*) ;;
+            *) echo "Refusing ref ${GITHUB_REF}: production migrations run only from main or release/*."; exit 1 ;;
+          esac
+          if [ "${CONFIRM}" != "migrate-production" ]; then
+            echo "Refusing to migrate. Confirmation must be exactly migrate-production."
+            exit 1
+          fi
+          {
+            echo "### Production migration (private runner)"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Ref: \`${GITHUB_REF}\`"
+            echo "- Runner: \`${RUNNER_NAME}\`"
+            echo "- Started (UTC): $(date -u +%FT%TZ)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Checkout (approved commit only)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies (lockfile)
+        run: npm ci
+
+      - name: Private-network preflight (DNS must be private, TLS on)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          [ -n "${DATABASE_URL}" ] || { echo "DATABASE_URL production-environment secret is required"; exit 1; }
+          # DIRECT_URL falls back for Prisma's directUrl; never print either URL.
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          bash infra/azure/migration-runner/test-postgres-private-connectivity.sh
+
+      - name: Validate Prisma schema
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          npx prisma validate
+
+      - name: Scan migrations for destructive SQL
+        env:
+          MIGRATION_DESTRUCTIVE_ACK: ${{ inputs.acknowledge_destructive }}
+        run: node scripts/check-migration-safety.mjs
+
+      - name: Generate Prisma Client
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          npm run prisma:generate
+
+      - name: Verify migration files
+        run: |
+          set -euo pipefail
+          test -f prisma/migrations/migration_lock.toml
+          grep -q 'provider = "postgresql"' prisma/migrations/migration_lock.toml
+          count="$(find prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+          echo "Migration directories: ${count}"
+          test "${count}" -gt 0
+          echo "Migration files verified. SQL contents are not printed."
+
+      - name: Verify required PostgreSQL extensions (read-only)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          node scripts/check-postgres-extensions.mjs
+
+      - name: Migration status (before)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          set +e
+          npm run prisma:migrate:status
+          status=$?
+          set -e
+          echo "prisma migrate status exit code: ${status} (1 = pending migrations, applied next)"
+
+      # The ONLY apply command allowed in production.
+      # Never prisma migrate dev / db push / migrate reset here.
+      - name: Apply migrations (prisma migrate deploy)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          npm run prisma:migrate:deploy
+
+      - name: Migration status (after — must be up to date)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          npm run prisma:migrate:status
+
+      - name: Record outcome
+        if: always()
+        run: |
+          {
+            echo "- Outcome: \`${{ job.status }}\`"
+            echo "- Finished (UTC): $(date -u +%FT%TZ)"
+            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Production migration job outcome: ${{ job.status }} (commit ${GITHUB_SHA})"

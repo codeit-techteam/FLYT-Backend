@@ -1893,6 +1893,42 @@ paths:
       summary: GET /service-categories
       responses:
         "200":
+          description: Active categories with bookable flag and active pricing summary (null pricing = not bookable)
+  /admin/service-categories:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: List service + vehicle categories with bookable status (pricing:read)
+      responses:
+        "200":
+          description: OK
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Create a service category (pricing:write, audited)
+      responses:
+        "201":
+          description: Created
+  /admin/service-categories/vehicle-categories:
+    post:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Create a vehicle category (pricing:write, audited)
+      responses:
+        "201":
+          description: Created
+  /admin/service-categories/{id}:
+    patch:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Update/activate/deactivate a service category (pricing:write)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
           description: OK
   /maps/routes/compute:
     post:
