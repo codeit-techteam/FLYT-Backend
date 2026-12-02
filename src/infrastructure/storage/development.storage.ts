@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'fs/promises';
 import { dirname, join, resolve } from 'path';
-import type { BlobHead, PresignResult, PresignUploadInput, StorageProvider } from './types';
+import type { BlobHead, PresignResult, PresignUploadInput, StorageHealthResult, StorageProvider } from './types';
 import { splitStorageKey } from './types';
 import { env } from '../../config/env';
 
@@ -83,7 +83,7 @@ export class DevelopmentStorageProvider implements StorageProvider {
     await mkdir(join(process.cwd(), 'uploads', '.blob'), { recursive: true });
   }
 
-  async checkHealth(): Promise<boolean> {
-    return true; // local disk provider is always reachable in development/test
+  async checkHealth(): Promise<StorageHealthResult> {
+    return { ok: true }; // local disk provider is always reachable in development/test
   }
 }

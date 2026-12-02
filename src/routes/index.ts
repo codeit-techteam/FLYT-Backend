@@ -30,7 +30,7 @@ import { mapsRouter } from '../modules/maps/maps.routes';
 import { devicesRouter } from '../modules/devices/devices.routes';
 import { serviceAreasAdminRouter } from '../modules/service-areas/service-areas.routes';
 import { devStorageRouter, storageRouter } from '../modules/storage/storage.routes';
-import { getStorageProvider } from '../infrastructure/storage';
+import { getStorageProvider, type StorageHealthResult } from '../infrastructure/storage';
 import { env } from '../config/env';
 import { checkDatabaseHealth } from '../config/database';
 import { checkRedisHealth } from '../config/redis';
@@ -102,15 +102,17 @@ function deploymentMeta() {
   };
 }
 
-async function checkStorageHealth(): Promise<boolean> {
+async function checkStorageHealth(): Promise<StorageHealthResult> {
   try {
     // Bound the check so a misconfigured/unreachable Azure endpoint can't hang /health.
     return await Promise.race([
       getStorageProvider().checkHealth(),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000)),
+      new Promise<StorageHealthResult>((resolve) =>
+        setTimeout(() => resolve({ ok: false, error: 'HealthCheckTimeout:3000ms' }), 3000),
+      ),
     ]);
-  } catch {
-    return false;
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.name : 'UnknownError' };
   }
 }
 
@@ -128,7 +130,7 @@ async function readinessPayload() {
 healthRouter.get('/health', async (_req, res) => {
   const { ready, db, redis, queues, storage } = await readinessPayload();
   const queuesOk = queues.rideQueue && queues.notificationQueue;
-  const status = ready ? (queuesOk && storage ? 'ok' : 'degraded') : 'unhealthy';
+  const status = ready ? (queuesOk && storage.ok ? 'ok' : 'degraded') : 'unhealthy';
   res.status(ready ? 200 : 503).json({
     success: true,
     data: {
@@ -139,7 +141,10 @@ healthRouter.get('/health', async (_req, res) => {
       checks: {
         database: db,
         redis,
-        storage,
+        storage: storage.ok,
+        // Machine-readable failure detail (error class + Azure code only, no
+        // secrets) so storage outages are diagnosable from /health directly.
+        ...(storage.ok ? {} : { storageError: storage.error ?? 'UnknownError' }),
         queues: {
           ride: queues.rideQueue,
           notification: queues.notificationQueue,
@@ -157,7 +162,7 @@ async function readyHandler(_req: import('express').Request, res: import('expres
     res.status(503).json({
       success: false,
       error: { code: 'NOT_READY', message: 'Dependencies not ready' },
-      data: { database: db, redis, storage, queues: queues.rideQueue, ...deploymentMeta() },
+      data: { database: db, redis, storage: storage.ok, queues: queues.rideQueue, ...deploymentMeta() },
     });
     return;
   }
@@ -165,7 +170,7 @@ async function readyHandler(_req: import('express').Request, res: import('expres
     success: true,
     data: {
       ready: true,
-      storage,
+      storage: storage.ok,
       ...deploymentMeta(),
       queues: {
         ride: queues.rideQueue,

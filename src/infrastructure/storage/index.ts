@@ -32,5 +32,5 @@ export function resetStorageProviderForTests(): void {
   provider = null;
 }
 
-export type { StorageProvider, PresignUploadInput, PresignResult, BlobHead } from './types';
+export type { StorageProvider, PresignUploadInput, PresignResult, BlobHead, StorageHealthResult } from './types';
 export * from './containers';

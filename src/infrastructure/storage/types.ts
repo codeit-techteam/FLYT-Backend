@@ -37,7 +37,16 @@ export interface StorageProvider {
   /** Create containers if missing (private access only). Idempotent. */
   ensureContainers(containerNames: string[]): Promise<void>;
   /** Read-only reachability/auth check for /health. Must never create or mutate anything. */
-  checkHealth(): Promise<boolean>;
+  checkHealth(): Promise<StorageHealthResult>;
+}
+
+export interface StorageHealthResult {
+  ok: boolean;
+  /**
+   * Short machine-readable failure detail (`ErrorName:code`), e.g.
+   * `RestError:403`. Never contains credentials, tokens or SAS material.
+   */
+  error?: string;
 }
 
 /** Split a container-qualified key into container + blob name. Bare keys use `defaultContainer`. */

@@ -1,7 +1,7 @@
 import { createHmac, createHash } from 'crypto';
 import { env } from '../../config/env';
 import { AppError } from '../../common/errors/AppError';
-import type { PresignResult, PresignUploadInput, StorageProvider } from './types';
+import type { PresignResult, PresignUploadInput, StorageHealthResult, StorageProvider } from './types';
 
 /**
  * Minimal S3-compatible presigned URL generator for Cloudflare R2.
@@ -67,7 +67,7 @@ export class R2StorageProvider implements StorageProvider {
     throw AppError.badRequest('Cloudflare R2 storage is deprecated for FLYT — set STORAGE_PROVIDER=azure (or development locally)');
   }
   async ensureContainers(_containerNames: string[]): Promise<void> { /* legacy no-op */ }
-  async checkHealth(): Promise<boolean> { return false; /* deprecated provider is never healthy */ }
+  async checkHealth(): Promise<StorageHealthResult> { return { ok: false, error: 'DeprecatedProvider:r2' }; }
 
   private presign(
     method: string,

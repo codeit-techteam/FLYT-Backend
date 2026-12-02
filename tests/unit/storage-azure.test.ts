@@ -73,9 +73,13 @@ describe('storage health check (drives /health checks.storage)', () => {
   it('dev provider is healthy; unconfigured Azure provider is not (never throws)', async () => {
     const { DevelopmentStorageProvider } = await import('../../src/infrastructure/storage/development.storage');
     const { AzureBlobStorageProvider } = await import('../../src/infrastructure/storage/azure.storage');
-    await expect(new DevelopmentStorageProvider().checkHealth()).resolves.toBe(true);
-    // No AZURE_STORAGE_ACCOUNT_NAME in test env -> must report false, not crash /health.
-    await expect(new AzureBlobStorageProvider().checkHealth()).resolves.toBe(false);
+    await expect(new DevelopmentStorageProvider().checkHealth()).resolves.toEqual({ ok: true });
+    // No AZURE_STORAGE_ACCOUNT_NAME in test env -> must report not-ok with a
+    // machine-readable error detail, not crash /health.
+    const result = await new AzureBlobStorageProvider().checkHealth();
+    expect(result.ok).toBe(false);
+    expect(typeof result.error).toBe('string');
+    expect(result.error).not.toMatch(/key|token|sig=/i);
   });
 });
 

@@ -8,10 +8,35 @@ import { DefaultAzureCredential } from '@azure/identity';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { AppError } from '../../common/errors/AppError';
-import { splitStorageKey, type BlobHead, type PresignResult, type PresignUploadInput, type StorageProvider } from './types';
+import { splitStorageKey, type BlobHead, type PresignResult, type PresignUploadInput, type StorageHealthResult, type StorageProvider } from './types';
 import { ALL_STORAGE_CONTAINERS, STORAGE_CONTAINERS } from './containers';
 
 const DEFAULT_CONTAINER = 'customer-profiles';
+
+/**
+ * Compact, secret-free failure detail for /health: error class plus the first
+ * Azure error code / HTTP status found (unwrapping DefaultAzureCredential's
+ * aggregate error). Never includes messages, headers, tokens or URLs.
+ */
+function describeHealthError(err: unknown): string {
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [err];
+  let primary = 'UnknownError';
+  let detail = '';
+  while (queue.length) {
+    const current = queue.shift();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    const e = current as { name?: unknown; code?: unknown; statusCode?: unknown; errors?: unknown };
+    if (primary === 'UnknownError' && typeof e.name === 'string' && e.name) primary = e.name;
+    if (!detail) {
+      if (typeof e.code === 'string' && e.code) detail = e.code;
+      else if (typeof e.statusCode === 'number') detail = String(e.statusCode);
+    }
+    if (Array.isArray(e.errors)) queue.push(...e.errors);
+  }
+  return detail ? `${primary}:${detail}` : primary;
+}
 
 /**
  * Azure Blob Storage provider for `flytproductionstorage`.
@@ -71,7 +96,7 @@ export class AzureBlobStorageProvider implements StorageProvider {
     return this.client().getContainerClient(container);
   }
 
-  async checkHealth(): Promise<boolean> {
+  async checkHealth(): Promise<StorageHealthResult> {
     try {
       // Read-only container-level probe: proves endpoint reachability + Managed
       // Identity credential + RBAC without mutating anything. Container-level
@@ -79,13 +104,13 @@ export class AzureBlobStorageProvider implements StorageProvider {
       // Storage Blob Data Contributor; the service-level `getProperties` needs
       // the broader `blobServices/read` action, which that role does not grant.
       const res = await this.containerClient(STORAGE_CONTAINERS.PILOT_KYC).getProperties();
-      return Boolean(res);
+      return { ok: Boolean(res) };
     } catch (err) {
       logger.warn(
         { err: err instanceof Error ? err.message : String(err) },
         'Azure Blob Storage health check failed',
       );
-      return false;
+      return { ok: false, error: describeHealthError(err) };
     }
   }
 
