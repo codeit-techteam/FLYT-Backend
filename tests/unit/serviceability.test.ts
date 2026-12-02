@@ -56,6 +56,8 @@ describe('service area', () => {
       ADMIN_APP_URL: 'https://admin.flyt.example',
       DATABASE_URL: 'postgresql://flyt:flyt@db.example:5432/flyt_db?sslmode=require',
       REDIS_URL: 'rediss://:secret@cache.example:10000',
+      STORAGE_PROVIDER: 'azure',
+      AZURE_STORAGE_ACCOUNT_NAME: 'flytproductionstorage',
     });
     expect(serviceAreaEnforced()).toBe(true);
     expect(checkServiceability(CHENNAI.lat, CHENNAI.lng).serviceable).toBe(false);

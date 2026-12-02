@@ -110,6 +110,57 @@ components:
       properties:
         reason: { type: string }
 paths:
+  /storage/upload-authorizations:
+    post:
+      tags: [Admin]
+      summary: Authorize a direct Azure Blob upload (short-lived blob-scoped write SAS)
+      responses: { "201": { description: Upload authorized } }
+  /storage/uploads/{id}/complete:
+    post:
+      tags: [Admin]
+      summary: Complete an upload (server verifies blob size, type, signature, checksum; idempotent)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { "200": { description: File recorded as pending scan/review } }
+  /storage/files/{id}:
+    get:
+      tags: [Admin]
+      summary: File metadata (no permanent URL)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { "200": { description: File metadata } }
+    delete:
+      tags: [Admin]
+      summary: Soft-delete a file (verified KYC cannot be owner-deleted)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { "200": { description: Deleted } }
+  /storage/files/{id}/access:
+    get:
+      tags: [Admin]
+      summary: Short-lived read-only SAS URL after owner/admin authorization (audit-logged)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { "200": { description: Temporary access URL } }
+  /pilots/me/documents:
+    get:
+      tags: [Pilots]
+      summary: Pilot's own documents + vehicle photos with verification status
+      responses: { "200": { description: Document list } }
+  /admin/pilots/{pilotId}/documents:
+    get:
+      tags: [Admin]
+      summary: Admin list of a pilot's documents (pilots:read)
+      parameters: [{ name: pilotId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { "200": { description: Document list } }
+  /admin/pilots/{pilotId}/documents/{documentId}/verify:
+    post:
+      tags: [Admin]
+      summary: Verify a pilot document (pilots:write, audited)
+      parameters: [{ name: pilotId, in: path, required: true, schema: { type: string, format: uuid } }, { name: documentId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { "200": { description: Verified } }
+  /admin/pilots/{pilotId}/documents/{documentId}/reject:
+    post:
+      tags: [Admin]
+      summary: Reject a pilot document with required reason (pilots:write, audited)
+      parameters: [{ name: pilotId, in: path, required: true, schema: { type: string, format: uuid } }, { name: documentId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { "200": { description: Rejected } }
   /auth/send-otp:
     post:
       tags: [Auth]

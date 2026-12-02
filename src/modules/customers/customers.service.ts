@@ -1,6 +1,4 @@
-import { createHash, randomUUID } from 'crypto';
-import { mkdir, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { randomUUID } from 'crypto';
 import {
   CustomerPaymentMethodType,
   ExperienceMode,
@@ -15,6 +13,7 @@ import { env } from '../../config/env';
 import { AppError } from '../../common/errors/AppError';
 import { revokeAllUserTokens } from '../auth/token.service';
 import { modesService } from '../modes/modes.service';
+import { resolveStoredMediaUrl } from '../storage/media-url';
 
 const PROFESSIONS = new Set([
   'student',
@@ -30,13 +29,6 @@ const PROFESSIONS = new Set([
 const LANGUAGES = new Set(['en', 'hi', 'te', 'ur']);
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/i;
-
-function publicMediaUrl(storageKey: string | null | undefined): string | null {
-  if (!storageKey) return null;
-  if (/^https?:\/\//i.test(storageKey)) return storageKey;
-  const base = env().API_BASE_URL.replace(/\/$/, '');
-  return `${base}/uploads/${storageKey.replace(/^\/+/, '')}`;
-}
 
 export class CustomersService {
   async getMe(customerId: string) {
@@ -56,7 +48,7 @@ export class CustomersService {
 
     return {
       ...customer,
-      avatarUrl: publicMediaUrl(customer.avatarUrl),
+      avatarUrl: await resolveStoredMediaUrl(customer.avatarUrl),
       eligibility: {
         she: sheEligible,
         silver: silverEligible,
@@ -182,7 +174,9 @@ export class CustomersService {
   }
 
   /**
-   * Store customer avatar (base64 JSON — matches Pilot selfie upload pattern for RN clients).
+   * Legacy base64 avatar endpoint — retained for older clients, but bytes now go to
+   * Azure Blob (or dev storage locally) via StoredFile, never to local disk / Base64 in DB.
+   * New clients should use POST /storage/upload-authorizations + complete.
    */
   async uploadAvatar(
     customerId: string,
@@ -208,15 +202,13 @@ export class CustomersService {
     const customer = await prisma.customer.findUnique({ where: { id: customerId } });
     if (!customer) throw AppError.notFound('Customer not found');
 
-    const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-    const fileName = (input.fileName || `avatar.${ext}`).replace(/[^\w.\-]+/g, '_');
-    const hash = createHash('sha256').update(buffer).digest('hex').slice(0, 16);
-    const storageKey = `customers/${customerId}/avatar-${hash}.${ext}`;
-
-    const uploadsRoot = join(process.cwd(), 'uploads');
-    await mkdir(join(uploadsRoot, 'customers', customerId), { recursive: true });
-    await writeFile(join(uploadsRoot, storageKey), buffer);
-
+    const { storageService } = await import('../storage/storage.service');
+    const { StoredFileOwnerType } = await import('@prisma/client');
+    const stored = await storageService.storeBytesDirect({
+      ownerId: customerId, ownerType: StoredFileOwnerType.CUSTOMER, category: 'CUSTOMER_PROFILE',
+      buffer, mimeType: mime, fileName: input.fileName,
+    });
+    const storageKey = `${stored.containerName}/${stored.blobName}`;
     const uploadedAt = new Date();
     await prisma.customer.update({
       where: { id: customerId },
@@ -224,9 +216,10 @@ export class CustomersService {
     });
 
     return {
-      avatarUrl: publicMediaUrl(storageKey),
+      avatarUrl: await resolveStoredMediaUrl(storageKey),
       remoteRef: storageKey,
-      fileName,
+      storedFileId: stored.id,
+      fileName: stored.originalFileName,
       uploadedAt: uploadedAt.toISOString(),
       bytes: buffer.length,
     };

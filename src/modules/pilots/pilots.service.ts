@@ -97,7 +97,8 @@ export class PilotsService {
       },
     });
     if (!pilot) throw AppError.notFound('Pilot not found');
-    return pilot;
+    const { resolveStoredMediaUrl } = await import('../storage/media-url');
+    return { ...pilot, avatarUrl: await resolveStoredMediaUrl(pilot.avatarUrl) };
   }
 
   /**
@@ -584,29 +585,30 @@ export class PilotsService {
       throw AppError.badRequest('Selfie is too large (max 5 MB)');
     }
 
-    const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-    const safeName = (fileName || `live-selfie.${ext}`).replace(/[^\w.\-]+/g, '_');
-    const hash = createHash('sha256').update(buffer).digest('hex').slice(0, 16);
-    const storageKey = `pilots/${pilotId}/identity-selfie-${hash}.${ext}`;
-
-    const uploadsRoot = join(process.cwd(), 'uploads');
-    const absolutePath = join(uploadsRoot, storageKey);
-    await mkdir(join(uploadsRoot, 'pilots', pilotId), { recursive: true });
-    await writeFile(absolutePath, buffer);
-
+    // Bytes go to Azure Blob (dev storage locally) via StoredFile — never local disk.
+    const { storageService } = await import('../storage/storage.service');
+    const { StoredFileOwnerType } = await import('@prisma/client');
+    const stored = await storageService.storeBytesDirect({
+      ownerId: pilotId, ownerType: StoredFileOwnerType.PILOT, category: 'PILOT_PROFILE',
+      documentType: 'PROFILE_PHOTO', buffer, mimeType: mime, fileName,
+    });
+    const storageKey = `${stored.containerName}/${stored.blobName}`;
     const uploadedAt = new Date();
+    let pilotDocumentId: string | null = null;
     await prisma.$transaction(async (tx) => {
-      await tx.pilotDocument.create({
+      const doc = await tx.pilotDocument.create({
         data: {
           id: randomUUID(),
           pilotId,
           type: DocumentType.PROFILE_PHOTO,
+          storedFileId: stored.id,
           storageKey,
-          fileName: safeName,
-          mimeType: mime,
+          fileName: stored.originalFileName,
+          mimeType: stored.mimeType,
           status: 'PENDING',
         },
       });
+      pilotDocumentId = doc.id;
       await tx.pilot.update({
         where: { id: pilotId },
         data: { avatarUrl: storageKey },
@@ -615,6 +617,8 @@ export class PilotsService {
 
     return {
       remoteRef: storageKey,
+      storedFileId: stored.id,
+      pilotDocumentId,
       uploadedAt: uploadedAt.toISOString(),
       bytes: buffer.length,
     };

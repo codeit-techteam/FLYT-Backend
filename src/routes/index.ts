@@ -29,6 +29,8 @@ import { pricingAdminRouter, pricingRouter } from '../modules/pricing/pricing.ro
 import { mapsRouter } from '../modules/maps/maps.routes';
 import { devicesRouter } from '../modules/devices/devices.routes';
 import { serviceAreasAdminRouter } from '../modules/service-areas/service-areas.routes';
+import { devStorageRouter, storageRouter } from '../modules/storage/storage.routes';
+import { getStorageProvider } from '../infrastructure/storage';
 import { env } from '../config/env';
 import { checkDatabaseHealth } from '../config/database';
 import { checkRedisHealth } from '../config/redis';
@@ -64,6 +66,8 @@ apiRouter.get('/schedule-policy', async (_req, res, next) => {
     next(error);
   }
 });
+apiRouter.use('/storage', storageRouter);
+apiRouter.use('/dev', devStorageRouter);
 apiRouter.use('/customers', customersRouter);
 apiRouter.use('/pilots', pilotsRouter);
 apiRouter.use('/pilot', pilotOffersRouter);
@@ -98,20 +102,33 @@ function deploymentMeta() {
   };
 }
 
+async function checkStorageHealth(): Promise<boolean> {
+  try {
+    // Bound the check so a misconfigured/unreachable Azure endpoint can't hang /health.
+    return await Promise.race([
+      getStorageProvider().checkHealth(),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000)),
+    ]);
+  } catch {
+    return false;
+  }
+}
+
 async function readinessPayload() {
-  const [db, redis, queues] = await Promise.all([
+  const [db, redis, queues, storage] = await Promise.all([
     checkDatabaseHealth(),
     checkRedisHealth(),
     checkQueueHealth(),
+    checkStorageHealth(),
   ]);
   const ready = Boolean(db && redis);
-  return { ready, db, redis, queues };
+  return { ready, db, redis, queues, storage };
 }
 
 healthRouter.get('/health', async (_req, res) => {
-  const { ready, db, redis, queues } = await readinessPayload();
+  const { ready, db, redis, queues, storage } = await readinessPayload();
   const queuesOk = queues.rideQueue && queues.notificationQueue;
-  const status = ready ? (queuesOk ? 'ok' : 'degraded') : 'unhealthy';
+  const status = ready ? (queuesOk && storage ? 'ok' : 'degraded') : 'unhealthy';
   res.status(ready ? 200 : 503).json({
     success: true,
     data: {
@@ -122,6 +139,7 @@ healthRouter.get('/health', async (_req, res) => {
       checks: {
         database: db,
         redis,
+        storage,
         queues: {
           ride: queues.rideQueue,
           notification: queues.notificationQueue,
@@ -134,12 +152,12 @@ healthRouter.get('/health', async (_req, res) => {
 });
 
 async function readyHandler(_req: import('express').Request, res: import('express').Response) {
-  const { ready, db, redis, queues } = await readinessPayload();
+  const { ready, db, redis, queues, storage } = await readinessPayload();
   if (!ready) {
     res.status(503).json({
       success: false,
       error: { code: 'NOT_READY', message: 'Dependencies not ready' },
-      data: { database: db, redis, queues: queues.rideQueue, ...deploymentMeta() },
+      data: { database: db, redis, storage, queues: queues.rideQueue, ...deploymentMeta() },
     });
     return;
   }
@@ -147,6 +165,7 @@ async function readyHandler(_req: import('express').Request, res: import('expres
     success: true,
     data: {
       ready: true,
+      storage,
       ...deploymentMeta(),
       queues: {
         ride: queues.rideQueue,
@@ -163,6 +182,24 @@ function liveHandler(_req: import('express').Request, res: import('express').Res
     data: { live: true, ...deploymentMeta() },
   });
 }
+
+/**
+ * Service root — safe public metadata only (no secrets, hosts, or stack info).
+ * Keeps `GET /` from falling through to the 404 handler on Azure / uptime checks.
+ */
+healthRouter.get('/', (_req, res) => {
+  res.json({
+    success: true,
+    data: {
+      service: 'FLYT API',
+      environment: env().NODE_ENV,
+      status: 'ok',
+      health: '/health',
+      apiBase: '/api/v1',
+      timestamp: new Date().toISOString(),
+    },
+  });
+});
 
 healthRouter.get('/ready', readyHandler);
 healthRouter.get('/live', liveHandler);

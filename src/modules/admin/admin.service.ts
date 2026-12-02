@@ -1,4 +1,4 @@
-import { DocumentStatus, Gender, PilotStatus, Prisma, UserStatus } from '@prisma/client';
+import { DocumentStatus, Gender, PilotStatus, Prisma, StoredFileUploadStatus, UserStatus } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { env } from '../../config/env';
 import { AppError } from '../../common/errors/AppError';
@@ -1097,6 +1097,7 @@ export class AdminService {
             rejectionReason: true,
             createdAt: true,
             storageKey: true,
+            storedFileId: true,
           },
         },
         vehicles: {
@@ -1139,16 +1140,14 @@ export class AdminService {
 
     const documents = pilot.documents.map((d) => {
       const { storageKey, ...safe } = d;
-      const key = (storageKey ?? '').replace(/^\/+/, '');
+      // Never expose a permanent/storage URL. Azure-backed files are fetched via
+      // GET /admin/pilots/:pilotId/documents/:documentId (short-lived SAS, audited).
+      // Legacy local files keep their relative path only for pre-Azure records.
+      const isLegacyLocal = Boolean(storageKey) && !d.storedFileId;
       return {
         ...safe,
         hasFile: Boolean(storageKey),
-        viewPath:
-          storageKey && /^https?:\/\//i.test(storageKey)
-            ? storageKey
-            : storageKey
-              ? `/uploads/${key}`
-              : null,
+        viewPath: isLegacyLocal ? `/uploads/${(storageKey ?? '').replace(/^\/+/, '')}` : null,
       };
     });
 
@@ -1165,6 +1164,10 @@ export class AdminService {
 
     return {
       ...pilot,
+      // Raw storage keys are never returned; clients use the audited SAS access endpoint.
+      avatarUrl: null,
+      avatarStoredFileId:
+        pilot.documents.find((d) => d.type === 'PROFILE_PHOTO' && d.storedFileId)?.storedFileId ?? null,
       city,
       documents,
       ratingAvg: Number(pilot.ratingAvg),
@@ -1995,13 +1998,26 @@ export class AdminService {
         },
       });
 
+      if (doc.storedFileId) {
+        await tx.storedFile.update({
+          where: { id: doc.storedFileId },
+          data: {
+            uploadStatus: decision === 'APPROVED' ? StoredFileUploadStatus.VERIFIED : StoredFileUploadStatus.REJECTED,
+            verificationStatus: decision === 'APPROVED' ? DocumentStatus.APPROVED : DocumentStatus.REJECTED,
+            verifiedAt: decision === 'APPROVED' ? new Date() : null,
+            verifiedBy: adminUserId,
+            rejectionReason: decision === 'REJECTED' ? reason!.trim() : null,
+          },
+        });
+      }
+
       await tx.auditLog.create({
         data: {
           actorId: adminUserId,
           action: decision === 'APPROVED' ? 'PILOT_DOCUMENT_APPROVED' : 'PILOT_DOCUMENT_REJECTED',
           entityType: 'PilotDocument',
           entityId: documentId,
-          metadata: { pilotId, previous, reason: reason ?? null, type: doc.type },
+          metadata: { pilotId, previous, reason: reason ?? null, type: doc.type, storedFileId: doc.storedFileId ?? null },
         },
       });
 
@@ -2011,23 +2027,76 @@ export class AdminService {
     return updated;
   }
 
+  async getCustomerMedia(customerId: string, adminUserId: string) {
+    const customer = await prisma.customer.findUnique({ where: { id: customerId }, select: { id: true, avatarUrl: true } });
+    if (!customer) throw AppError.notFound('Customer not found');
+    const { StoredFileOwnerType } = await import('@prisma/client');
+    const files = await prisma.storedFile.findMany({
+      where: { ownerType: StoredFileOwnerType.CUSTOMER, ownerId: customerId, uploadStatus: { not: StoredFileUploadStatus.DELETED } },
+      orderBy: { createdAt: 'desc' },
+    });
+    await prisma.auditLog.create({
+      data: { actorId: adminUserId, action: 'ADMIN_CUSTOMER_MEDIA_VIEWED', entityType: 'Customer', entityId: customerId, metadata: { fileCount: files.length } },
+    }).catch(() => undefined);
+    const { publicFileDto } = await import('../storage/storage.service');
+    return { customerId, files: files.map(publicFileDto) };
+  }
+
   /**
-   * Returns a same-origin uploads path for authorized admins.
-   * Does not expose storage provider secrets; only relative media path.
+   * Authorized admin access to a pilot document. Azure-backed files return a
+   * short-lived read-only SAS URL (never a permanent/public link) and the view
+   * is audit-logged. Legacy pre-Azure local files keep the relative path.
    */
-  async getPilotDocumentViewUrl(pilotId: string, documentId: string) {
+  async getPilotDocumentViewUrl(
+    pilotId: string,
+    documentId: string,
+    adminUser?: { id: string },
+    ipAddress?: string,
+  ) {
     const doc = await prisma.pilotDocument.findFirst({
       where: { id: documentId, pilotId },
-      select: { id: true, storageKey: true, fileName: true, mimeType: true, status: true },
+      select: { id: true, storageKey: true, fileName: true, mimeType: true, status: true, storedFileId: true },
     });
     if (!doc) throw AppError.notFound('Pilot document not found');
     if (!doc.storageKey) throw AppError.notFound('Document file is not available');
 
-    const key = doc.storageKey.replace(/^\/+/, '');
-    const viewPath = /^https?:\/\//i.test(doc.storageKey)
-      ? doc.storageKey
-      : `/uploads/${key}`;
+    if (adminUser) {
+      const { writeAudit } = await import('../audit/audit.service');
+      await writeAudit({
+        actorId: adminUser.id,
+        action: 'PILOT_DOCUMENT_VIEWED',
+        entityType: 'PilotDocument',
+        entityId: doc.id,
+        ipAddress: ipAddress ?? null,
+        metadata: { pilotId, storedFileId: doc.storedFileId ?? null },
+      });
+    }
 
+    if (doc.storedFileId) {
+      const { storageService } = await import('../storage/storage.service');
+      const actorUser = (adminUser as { userType?: string } | undefined)?.userType
+        ? (adminUser as never)
+        : { id: adminUser?.id ?? 'admin', userType: 'ADMIN', roles: ['super_admin'], permissions: ['pilots:read'] };
+      const access = await storageService.createAccessUrl(
+        { user: actorUser as never, ip: ipAddress ?? null },
+        doc.storedFileId,
+        'view',
+      );
+      return {
+        documentId: doc.id,
+        storedFileId: doc.storedFileId,
+        fileName: doc.fileName,
+        mimeType: doc.mimeType,
+        status: doc.status,
+        viewPath: null,
+        url: access.url,
+        accessUrl: access.url,
+        expiresInSeconds: access.expiresInSeconds,
+      };
+    }
+
+    const key = doc.storageKey.replace(/^\/+/, '');
+    const viewPath = /^https?:\/\//i.test(doc.storageKey) ? doc.storageKey : `/uploads/${key}`;
     return {
       documentId: doc.id,
       fileName: doc.fileName,

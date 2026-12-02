@@ -80,13 +80,33 @@ const envSchema = z.object({
   /** development = log only; firebase = FCM + Expo composite; expo = Expo Push (+ log for native). */
   PUSH_PROVIDER: z.enum(['development', 'firebase', 'expo']).default('development'),
 
+  // Legacy Cloudflare R2 vars — retained only so old deployments fail loudly.
+  // FLYT production storage is Azure Blob (below); do not configure R2 for new deploys.
   R2_ACCOUNT_ID: z.string().optional().default(''),
   R2_ACCESS_KEY_ID: z.string().optional().default(''),
   R2_SECRET_ACCESS_KEY: z.string().optional().default(''),
   R2_BUCKET_NAME: z.string().optional().default('flyt-private'),
   R2_ENDPOINT: z.string().optional().default(''),
   R2_PUBLIC_BASE_URL: z.string().optional().default(''),
-  STORAGE_PROVIDER: z.enum(['development', 'r2']).default('development'),
+  /** development = local disk (dev only) | azure = Azure Blob (production) | r2 = legacy/deprecated */
+  STORAGE_PROVIDER: z.enum(['development', 'r2', 'azure']).default('development'),
+  /** Azure Blob — account `flytproductionstorage` (Central India, StorageV2, LRS). */
+  AZURE_STORAGE_ACCOUNT_NAME: z.string().optional().default(''),
+  /** Optional override; defaults to https://{account}.blob.core.windows.net */
+  AZURE_STORAGE_ENDPOINT: z.string().optional().default(''),
+  /** LOCAL DEVELOPMENT ONLY — never set on Azure App Service; use Managed Identity there. */
+  AZURE_STORAGE_CONNECTION_STRING: z.string().optional().default(''),
+  AZURE_STORAGE_UPLOAD_SAS_EXPIRY_SECONDS: z.coerce.number().int().min(60).max(900).default(600),
+  AZURE_STORAGE_READ_SAS_EXPIRY_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
+  /** Hard cap for KYC/document uploads (profile/vehicle images are capped lower in code). */
+  STORAGE_MAX_FILE_BYTES: z.coerce.number().int().positive().max(25 * 1024 * 1024).default(10 * 1024 * 1024),
+  /** Pending upload authorisations older than this are abandoned and cleaned up. */
+  STORAGE_ABANDONED_UPLOAD_TTL_HOURS: z.coerce.number().int().positive().max(720).default(24),
+  /**
+   * Business-approved KYC retention in days. Empty/unset = retain (no automatic
+   * permanent deletion). Must be approved by the business/legal team before setting.
+   */
+  STORAGE_KYC_RETENTION_DAYS: z.coerce.number().int().positive().optional(),
 
   /** development = log only (cannot deliver in production); smtp = nodemailer via SMTP_URL. */
   EMAIL_PROVIDER: z.enum(['development', 'smtp']).default('development'),
@@ -362,6 +382,21 @@ export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
 
     if (raw.VOICE_DEV_AUTO_CONNECT === 'true') {
       throw new Error('VOICE_DEV_AUTO_CONNECT must not be true in production');
+    }
+    if (parsed.data.STORAGE_PROVIDER !== 'azure') {
+      throw new Error(
+        'STORAGE_PROVIDER=azure is required in production (Azure Blob Storage; local/R2 storage must not hold production uploads)',
+      );
+    }
+    if (!parsed.data.AZURE_STORAGE_ACCOUNT_NAME.trim()) {
+      throw new Error(
+        'AZURE_STORAGE_ACCOUNT_NAME is required in production (flytproductionstorage) — authenticate with Managed Identity, not account keys',
+      );
+    }
+    if (parsed.data.AZURE_STORAGE_CONNECTION_STRING.trim()) {
+      throw new Error(
+        'AZURE_STORAGE_CONNECTION_STRING must not be set in production — use Managed Identity (Storage Blob Data Contributor)',
+      );
     }
   }
 

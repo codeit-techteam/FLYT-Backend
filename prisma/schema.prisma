@@ -902,10 +902,74 @@ model PilotVerification {
   @@map("pilot_verifications")
 }
 
+enum StoredFileOwnerType {
+  CUSTOMER
+  PILOT
+  ADMIN
+}
+
+enum StoredFileCategory {
+  CUSTOMER_PROFILE
+  PILOT_PROFILE
+  PILOT_KYC
+  PILOT_VEHICLE
+  CUSTOMER_DOCUMENT
+  RIDE_ATTACHMENT
+  ADMIN_UPLOAD
+}
+
+enum StoredFileUploadStatus {
+  PENDING_UPLOAD
+  UPLOADED
+  PENDING_SCAN
+  PENDING_REVIEW
+  VERIFIED
+  REJECTED
+  DELETED
+}
+
+/// Generic file metadata for Azure Blob objects. Binary data NEVER lives in Postgres;
+/// only the private container/blob identifiers + validation metadata are stored here.
+/// SAS URLs are generated on demand and are never persisted.
+model StoredFile {
+  id               String                 @id @default(uuid()) @db.Uuid
+  ownerId          String                 @map("owner_id") @db.Uuid
+  ownerType        StoredFileOwnerType    @map("owner_type")
+  category         StoredFileCategory
+  /// e.g. DRIVING_LICENSE, VEHICLE_RC, PROFILE_PHOTO, VEHICLE_FRONT — validated in code per category.
+  documentType     String?                @map("document_type") @db.VarChar(64)
+  storageProvider  String                 @default("AZURE_BLOB") @map("storage_provider") @db.VarChar(32)
+  containerName    String                 @map("container_name") @db.VarChar(64)
+  blobName         String                 @map("blob_name") @db.VarChar(512)
+  originalFileName String                 @map("original_file_name") @db.VarChar(255)
+  mimeType         String                 @map("mime_type") @db.VarChar(128)
+  fileSize         BigInt?                @map("file_size")
+  checksum         String?                @db.VarChar(64)
+  uploadStatus     StoredFileUploadStatus @default(PENDING_UPLOAD) @map("upload_status")
+  verificationStatus DocumentStatus?      @map("verification_status")
+  uploadedAt       DateTime?              @map("uploaded_at") @db.Timestamptz(6)
+  verifiedAt       DateTime?              @map("verified_at") @db.Timestamptz(6)
+  verifiedBy       String?                @map("verified_by") @db.Uuid
+  rejectionReason  String?                @map("rejection_reason")
+  expiresAt        DateTime?              @map("expires_at") @db.Timestamptz(6)
+  deletedAt        DateTime?              @map("deleted_at") @db.Timestamptz(6)
+  createdAt        DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  pilotDocument PilotDocument?
+
+  @@unique([containerName, blobName])
+  @@index([ownerType, ownerId, category])
+  @@index([uploadStatus, createdAt])
+  @@map("stored_files")
+}
+
 model PilotDocument {
   id           String         @id @default(uuid()) @db.Uuid
   pilotId      String         @map("pilot_id") @db.Uuid
   type         DocumentType
+  /// Azure-backed file metadata when uploaded via the storage flow; null for legacy local files.
+  storedFileId String?        @unique @map("stored_file_id") @db.Uuid
   storageKey   String         @map("storage_key")
   fileName     String         @map("file_name")
   mimeType     String         @map("mime_type") @db.VarChar(128)
@@ -917,7 +981,8 @@ model PilotDocument {
   createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt    DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  pilot Pilot @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+  pilot      Pilot       @relation(fields: [pilotId], references: [id], onDelete: Cascade)
+  storedFile StoredFile? @relation(fields: [storedFileId], references: [id], onDelete: SetNull)
 
   @@index([pilotId, type])
   @@map("pilot_documents")

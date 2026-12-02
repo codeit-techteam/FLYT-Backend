@@ -307,8 +307,41 @@ export class AdminController {
     try {
       sendSuccess(
         res,
-        await adminService.getPilotDocumentViewUrl(req.params.pilotId!, req.params.documentId!),
+        await adminService.getPilotDocumentViewUrl(req.params.pilotId!, req.params.documentId!, req.user!, req.ip),
       );
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  pilotDocuments = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const { storageService } = await import('../storage/storage.service');
+      sendSuccess(res, await storageService.listMyPilotDocuments(req.params.pilotId!));
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  verifyPilotDocument = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(res, await adminService.reviewPilotDocument(req.params.pilotId!, req.params.documentId!, 'APPROVED', req.user!.id, req.body?.reason as string | undefined));
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  rejectPilotDocument = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(res, await adminService.reviewPilotDocument(req.params.pilotId!, req.params.documentId!, 'REJECTED', req.user!.id, req.body?.reason as string | undefined));
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  customerMedia = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      sendSuccess(res, await adminService.getCustomerMedia(req.params.customerId!, req.user!.id));
     } catch (error) {
       next(error);
     }

@@ -123,7 +123,14 @@ adminRouter.patch(
   adminController.setPilotSheEligibility,
 );
 adminRouter.get(
+  '/pilots/:pilotId/documents',
+  requirePermission('pilots:read'),
+  validateRequest({ params: z.object({ pilotId: z.string().uuid() }) }),
+  adminController.pilotDocuments,
+);
+adminRouter.get(
   '/pilots/:pilotId/documents/:documentId',
+  requirePermission('pilots:read'),
   validateRequest({
     params: z.object({
       pilotId: z.string().uuid(),
@@ -134,6 +141,7 @@ adminRouter.get(
 );
 adminRouter.post(
   '/pilots/:pilotId/documents/:documentId/review',
+  requirePermission('pilots:write'),
   validateRequest({
     params: z.object({
       pilotId: z.string().uuid(),
@@ -145,6 +153,30 @@ adminRouter.post(
     }),
   }),
   adminController.reviewPilotDocument,
+);
+adminRouter.post(
+  '/pilots/:pilotId/documents/:documentId/verify',
+  requirePermission('pilots:write'),
+  validateRequest({
+    params: z.object({ pilotId: z.string().uuid(), documentId: z.string().uuid() }),
+    body: z.object({ reason: z.string().max(2000).optional() }).optional(),
+  }),
+  adminController.verifyPilotDocument,
+);
+adminRouter.post(
+  '/pilots/:pilotId/documents/:documentId/reject',
+  requirePermission('pilots:write'),
+  validateRequest({
+    params: z.object({ pilotId: z.string().uuid(), documentId: z.string().uuid() }),
+    body: z.object({ reason: z.string().min(3).max(2000) }),
+  }),
+  adminController.rejectPilotDocument,
+);
+adminRouter.get(
+  '/customers/:customerId/media',
+  requirePermission('customers:read'),
+  validateRequest({ params: z.object({ customerId: z.string().uuid() }) }),
+  adminController.customerMedia,
 );
 
 adminRouter.get('/customers', adminController.customers);

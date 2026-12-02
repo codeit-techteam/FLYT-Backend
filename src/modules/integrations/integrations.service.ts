@@ -171,8 +171,8 @@ export async function getIntegrationHealth() {
   const storage = configOnlyStatus({
     mode: e.STORAGE_PROVIDER,
     developmentMode: 'development',
-    hasCredentials: Boolean(e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_ENDPOINT),
-    label: 'Storage / R2',
+    hasCredentials: Boolean(e.AZURE_STORAGE_ACCOUNT_NAME || e.AZURE_STORAGE_CONNECTION_STRING),
+    label: 'Storage / Azure Blob',
   });
   const voice = configOnlyStatus({
     mode: e.VOICE_PROVIDER,
@@ -290,7 +290,7 @@ export async function getIntegrationHealth() {
     item({ key: 'sms', name: 'SMS / OTP (MSG91)', category: 'third_party', provider: e.OTP_PROVIDER, ...sms }),
     item({ key: 'payments', name: 'Payments (Razorpay)', category: 'third_party', provider: e.PAYMENT_PROVIDER, ...pay }),
     item({ key: 'push', name: 'Push notifications (FCM)', category: 'third_party', provider: e.PUSH_PROVIDER, ...push }),
-    item({ key: 'storage', name: 'Storage (R2)', category: 'third_party', provider: e.STORAGE_PROVIDER, ...storage }),
+    item({ key: 'storage', name: 'Storage (Azure Blob)', category: 'third_party', provider: e.STORAGE_PROVIDER, ...storage }),
     item({ key: 'voice', name: 'Voice (Exotel)', category: 'third_party', provider: e.VOICE_PROVIDER, ...voice }),
     emailItem,
   ];

@@ -55,6 +55,20 @@ export class R2StorageProvider implements StorageProvider {
     await fetch(url, { method: 'DELETE' }).catch(() => undefined);
   }
 
+  // Legacy provider kept only so old env values fail loudly instead of silently
+  // pretending verification happened. New code must use Azure Blob (or dev locally).
+  async headObject(_key: string): Promise<never> {
+    throw AppError.badRequest('Cloudflare R2 storage is deprecated for FLYT — set STORAGE_PROVIDER=azure (or development locally)');
+  }
+  async getObjectBytes(_key: string): Promise<never> {
+    throw AppError.badRequest('Cloudflare R2 storage is deprecated for FLYT — set STORAGE_PROVIDER=azure (or development locally)');
+  }
+  async putObject(_key: string, _body: Buffer, _contentType: string): Promise<never> {
+    throw AppError.badRequest('Cloudflare R2 storage is deprecated for FLYT — set STORAGE_PROVIDER=azure (or development locally)');
+  }
+  async ensureContainers(_containerNames: string[]): Promise<void> { /* legacy no-op */ }
+  async checkHealth(): Promise<boolean> { return false; /* deprecated provider is never healthy */ }
+
   private presign(
     method: string,
     key: string,

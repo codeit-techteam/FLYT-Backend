@@ -14,6 +14,8 @@ const productionReady = {
   DATABASE_URL: 'postgresql://u:p@db.example:5432/flyt?sslmode=require',
   REDIS_URL: 'rediss://:secret@cache.example:10000',
   CORS_ORIGINS: 'https://app.flyt.example,https://admin.flyt.example',
+  STORAGE_PROVIDER: 'azure',
+  AZURE_STORAGE_ACCOUNT_NAME: 'flytproductionstorage',
 };
 
 describe('production env guards', () => {
