@@ -1,5 +1,6 @@
 import type { ConnectionOptions, QueueOptions, WorkerOptions } from 'bullmq';
 import { env } from '../../config/env';
+import { decodeUrlCredential } from '../../common/utils/url-credentials';
 
 /** True when Redis must use TLS (Azure Managed Redis / Cache for Redis). */
 export function redisUsesTls(): boolean {
@@ -21,8 +22,10 @@ export function getBullConnection(): ConnectionOptions {
   return {
     host: url.hostname,
     port: Number(url.port || (useTls ? 6380 : 6379)),
-    username: url.username || undefined,
-    password: url.password || e.REDIS_PASSWORD || undefined,
+    // Decode WHATWG URL percent-encoding (e.g. "%3D" -> "=" in Azure keys);
+    // REDIS_PASSWORD is discrete and used verbatim. See url-credentials.ts.
+    username: decodeUrlCredential(url.username),
+    password: decodeUrlCredential(url.password) || e.REDIS_PASSWORD || undefined,
     maxRetriesPerRequest: null,
     ...(useTls ? { tls: {} } : {}),
   };

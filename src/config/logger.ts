@@ -32,6 +32,10 @@ export const logger = pino({
       'refreshToken',
       'secret',
       'authorization',
+      // ioredis ReplyError carries the AUTH command (incl. password) here.
+      'err.command',
+      '*.command',
+      'err.command.args',
     ],
     censor: '[REDACTED]',
   },

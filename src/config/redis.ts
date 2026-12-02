@@ -1,6 +1,7 @@
 import Redis from 'ioredis';
 import { env } from './env';
 import { logger } from './logger';
+import { decodeUrlCredential } from '../common/utils/url-credentials';
 
 let redisClient: Redis | null = null;
 let redisSubscriber: Redis | null = null;
@@ -11,8 +12,12 @@ function createRedis(url: string, label: string): Redis {
   const forceTls = e.REDIS_TLS === true;
   const parsed = new URL(url);
   const useTls = forceTls || parsed.protocol === 'rediss:';
-  const password = parsed.password || e.REDIS_PASSWORD || undefined;
-  const username = parsed.username || undefined;
+  // url.password/url.username are percent-encoded by WHATWG URL parsing
+  // (e.g. a trailing "=" in an Azure Redis key becomes "%3D"); decode before
+  // handing them to ioredis or AUTH fails with WRONGPASS. REDIS_PASSWORD is
+  // a discrete env var and is used verbatim.
+  const password = decodeUrlCredential(parsed.password) || e.REDIS_PASSWORD || undefined;
+  const username = decodeUrlCredential(parsed.username);
 
   // Prefer discrete connection fields when password lives outside the URL
   // (common Azure App Setting pattern: REDIS_URL host + REDIS_PASSWORD).
@@ -32,7 +37,11 @@ function createRedis(url: string, label: string): Redis {
 
   client.on('connect', () => logger.info({ label }, 'Redis connecting'));
   client.on('ready', () => logger.info({ label }, 'Redis ready'));
-  client.on('error', (err) => logger.error({ err, label }, 'Redis error'));
+  // Never log the raw ioredis error: ReplyError carries `command.args`,
+  // which for AUTH includes the Redis password in clear text.
+  client.on('error', (err) =>
+    logger.error({ err: { name: err.name, message: err.message }, label }, 'Redis error'),
+  );
   client.on('close', () => logger.warn({ label }, 'Redis connection closed'));
 
   return client;
