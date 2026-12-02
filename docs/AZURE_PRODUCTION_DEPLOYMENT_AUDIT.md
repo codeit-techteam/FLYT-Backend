@@ -151,3 +151,68 @@ Those portal workflows are **retired** (manual dispatch only, exit 1). Use `ci.y
 | `npm run test:ci -- tests/unit` | **45 files / 262 tests passed** |
 | Azure production connectivity | Not tested from this agent |
 | Production migrate / deploy | **Not executed** (by design) |
+
+---
+
+## Production deployment completed (2026-12-02)
+
+Deployed commit: `996f75e` (`main`). CI, Deploy API, and Deploy Worker all green.
+
+What had to change beyond the original plan, in the order it blocked us:
+
+1. **OIDC** — GitHub `production` environment secrets `AZURE_CLIENT_ID` /
+   `AZURE_TENANT_ID` / `AZURE_SUBSCRIPTION_ID` were missing, and the
+   `oidc-msi-8d40` federated credential used a stale subject. GitHub presents
+   `repo:codeit-techteam@255826548/FLYT-Backend@1444250105:environment:production`;
+   the credential now matches it. The identity has Contributor on
+   `rg-flyt-production` plus Website Contributor on both apps.
+2. **Postgres extensions** — `azure.extensions` only allowed `POSTGIS`;
+   init migration failed on `pgcrypto`. Now `POSTGIS,UUID-OSSP,PGCRYPTO`,
+   and all 22 migrations are applied (`Database schema is up to date!`).
+   PostGIS 3.6 verified via `PostGIS_Version()`.
+3. **Networking (Postgres)** — removing Postgres VNet integration left it
+   public while both apps are VNet-integrated. A NAT Gateway
+   (`flyt-appservice-nat`, `20.192.11.126`) on `flyt-appservice-integration`
+   plus `WEBSITE_VNET_ROUTE_ALL=1` gives both apps one firewall-allowed
+   egress IP. The broad `allowazureservices` rule was removed again;
+   remaining rules are the NAT IP, App Service outbound IPs, and the admin
+   laptop IP. `flyt-prod-postgres` stays public-endpoint + firewall, not
+   private — revisit if private access is ever re-created.
+4. **Redis auth (code bug)** — Node's WHATWG `URL` percent-encodes a
+   trailing `=` in `REDIS_URL` passwords (`%3D`), so ioredis/BullMQ sent the
+   encoded key and Azure replied `WRONGPASS`. Fixed in `165a217`:
+   `decodeUrlCredential` for URL credentials, `REDIS_PASSWORD` verbatim,
+   and ioredis AUTH errors are no longer logged (they leaked the key).
+   Production now uses host-only `REDIS_URL` + separate `REDIS_PASSWORD`.
+   The old clustered database's key appeared in pre-fix logs; that database
+   no longer exists, so the key is dead.
+5. **Redis cluster mode (infra)** — the Managed Redis database was
+   `OSSCluster`; BullMQ got `MOVED`/`CROSSSLOT` (multi-key Lua). The
+   `default` database was recreated as **`NoCluster`**, port 10000,
+   `NoEviction`, with fresh keys. Queue/cache contents were disposable
+   pre-launch data. Do not switch it back to a clustered policy without
+   migrating BullMQ/cache/pub-sub to cluster clients first.
+6. **Worker reachability** — `flyt-worker` had no VNet integration and
+   `publicNetworkAccess=Disabled` blocked OneDeploy (403). It now shares
+   the API's VNet integration; `deploy-worker.yml` temporarily enables
+   public access for SCM deploy and restores `Disabled` in an `always()`
+   step. `deploy-api.yml` polls `/live` before smoke (cold-start
+   node_modules extraction otherwise flakes it).
+7. **Queue health flag** — `scheduledDispatchRecovery` read a repeatable
+   job by custom `jobId` and always reported false; now checks the
+   repeatable registry (`996f75e`).
+
+Live checks at completion:
+
+| Check | Result |
+|---|---|
+| `GET /live`, `/health/live`, `/ready`, `/health/ready` | 200 |
+| `GET /health` | `ok`, database ✓, Redis ✓, ride/notification queues ✓, `scheduledDispatchRecovery: true` |
+| `scripts/smoke-api.mjs` against production | All 6 checks pass |
+| Worker log | `FLYT background workers started`, 6 queues, version `996f75e` |
+| API / Worker `DEPLOYMENT_VERSION` | `996f75e14305894d5e8bccf71532f6129e6888f7` |
+
+Remaining manual items: device validation, credential rotation for
+anything pasted outside Azure during setup, removing the laptop firewall
+rule when local migrate access is no longer needed, and the GitHub
+`production` environment protection rules (required reviewers).
