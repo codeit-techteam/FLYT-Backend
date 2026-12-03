@@ -1,6 +1,6 @@
 import { UserType, type User } from '@prisma/client';
 import { prisma } from '../../config/database';
-import { env } from '../../config/env';
+import { env, isDevFixedOtpEnabled } from '../../config/env';
 import { AppError } from '../../common/errors/AppError';
 import {
   generateCustomerNumber,
@@ -45,12 +45,10 @@ export class AuthService {
       );
     }
 
-    const useFixedDevOtp =
-      env().OTP_PROVIDER === 'development' &&
-      env().NODE_ENV !== 'production' &&
-      Boolean(env().DEV_FIXED_OTP);
-
-    const otp = useFixedDevOtp ? env().DEV_FIXED_OTP : generateOtp(env().OTP_LENGTH);
+    // Fixed dev OTP (default 123456) while MSG91 is not onboarded. The code is
+    // still hashed into `otp_verifications` in the database and delivered via
+    // the development SMS provider (log-only, no MSG91 call) in this mode.
+    const otp = isDevFixedOtpEnabled() ? env().DEV_FIXED_OTP : generateOtp(env().OTP_LENGTH);
     const codeHash = hashOtp(otp, phone);
     const expiresAt = new Date(Date.now() + env().OTP_EXPIRY_SECONDS * 1000);
 
@@ -71,7 +69,9 @@ export class AuthService {
       cooldownSeconds: env().OTP_RESEND_COOLDOWN_SECONDS,
     };
 
-    if (env().OTP_PROVIDER === 'development' && env().NODE_ENV !== 'production') {
+    // Surface the code only in fixed-dev-OTP mode so the apps can show
+    // "use 123456" to testers; with MSG91 live nothing is returned here.
+    if (isDevFixedOtpEnabled()) {
       result.devOtp = otp;
     }
 
@@ -116,12 +116,7 @@ export class AuthService {
     }
 
     const expected = hashOtp(input.otp, phone);
-    const fixedDevOtp =
-      env().OTP_PROVIDER === 'development' &&
-      env().NODE_ENV !== 'production' &&
-      env().DEV_FIXED_OTP
-        ? env().DEV_FIXED_OTP
-        : null;
+    const fixedDevOtp = isDevFixedOtpEnabled() ? env().DEV_FIXED_OTP : null;
     const matchesFixedDev = fixedDevOtp != null && input.otp === fixedDevOtp;
 
     if (expected !== record.codeHash && !matchesFixedDev) {

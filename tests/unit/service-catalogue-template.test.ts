@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 type Template = {
@@ -6,8 +7,9 @@ type Template = {
   serviceCategories: Array<{ code: string; vehicleCategoryCode: string }>;
 };
 
+// process.cwd() (not import.meta) so `tsc --noEmit` (module: CommonJS) passes.
 const template = JSON.parse(
-  readFileSync(new URL('../../scripts/service-catalogue.template.json', import.meta.url), 'utf8'),
+  readFileSync(join(process.cwd(), 'scripts/service-catalogue.template.json'), 'utf8'),
 ) as Template & Record<string, unknown>;
 
 describe('service catalogue seed template', () => {

@@ -1,5 +1,5 @@
 import { createServer } from 'http';
-import { loadEnv, env } from './config/env';
+import { loadEnv, env, isDevFixedOtpEnabled } from './config/env';
 import { logger } from './config/logger';
 import { connectDatabase, disconnectDatabase } from './config/database';
 import { connectRedis, disconnectRedis } from './config/redis';
@@ -13,6 +13,13 @@ async function bootstrap(): Promise<void> {
   if (config.APP_ROLE && config.APP_ROLE !== 'api') {
     throw new Error(
       `APP_ROLE=${config.APP_ROLE} is not valid for the API entrypoint (expected api or unset)`,
+    );
+  }
+
+  if (isDevFixedOtpEnabled(config)) {
+    logger.warn(
+      { otpProvider: config.OTP_PROVIDER, nodeEnv: config.NODE_ENV },
+      'Fixed development OTP is ENABLED (MSG91 not in use) — any phone can sign in with DEV_FIXED_OTP. Disable ALLOW_DEV_FIXED_OTP_IN_PRODUCTION and set OTP_PROVIDER=msg91 before public launch.',
     );
   }
 

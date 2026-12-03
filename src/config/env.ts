@@ -48,10 +48,23 @@ const envSchema = z.object({
   OTP_LENGTH: z.coerce.number().int().min(4).max(8).default(6),
   OTP_PROVIDER: z.enum(['development', 'msg91']).default('development'),
   /**
-   * Fixed OTP used only when OTP_PROVIDER=development and NODE_ENV!==production.
-   * Empty string = generate a random OTP (still returned as `devOtp` in the API response).
+   * Fixed OTP used only when the development provider is active
+   * (see `isDevFixedOtpEnabled`). Empty string = generate a random OTP
+   * (still returned as `devOtp` in the API response in that mode).
    */
   DEV_FIXED_OTP: z.string().regex(/^\d{4,8}$/).optional().default('123456'),
+  /**
+   * Explicit, temporary opt-in to the fixed development OTP on a deployed
+   * (NODE_ENV=production) environment — e.g. pre-launch Azure testing while
+   * MSG91 is not yet onboarded. Default false: production rejects
+   * OTP_PROVIDER=development unless this is exactly 'true'. Anyone who can
+   * request an OTP can sign in with DEV_FIXED_OTP while this is on, so it
+   * must be switched off (and OTP_PROVIDER=msg91) before public launch.
+   */
+  ALLOW_DEV_FIXED_OTP_IN_PRODUCTION: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
 
   MSG91_AUTH_KEY: z.string().optional().default(''),
   MSG91_SENDER_ID: z.string().optional().default(''),
@@ -306,8 +319,15 @@ export function loadEnv(raw: NodeJS.ProcessEnv = process.env): Env {
   }
 
   if (parsed.data.NODE_ENV === 'production') {
-    if (parsed.data.OTP_PROVIDER === 'development') {
-      throw new Error('OTP_PROVIDER=development is not allowed in production (use msg91)');
+    if (parsed.data.OTP_PROVIDER === 'development' && !parsed.data.ALLOW_DEV_FIXED_OTP_IN_PRODUCTION) {
+      throw new Error(
+        'OTP_PROVIDER=development is not allowed in production (use msg91, or set ALLOW_DEV_FIXED_OTP_IN_PRODUCTION=true for pre-launch fixed-OTP testing)',
+      );
+    }
+    if (parsed.data.ALLOW_DEV_FIXED_OTP_IN_PRODUCTION && parsed.data.OTP_PROVIDER !== 'development') {
+      throw new Error(
+        'ALLOW_DEV_FIXED_OTP_IN_PRODUCTION=true requires OTP_PROVIDER=development (it has no effect with msg91)',
+      );
     }
     if (parsed.data.OTP_PROVIDER === 'msg91' && !parsed.data.MSG91_AUTH_KEY) {
       throw new Error('MSG91_AUTH_KEY is required when OTP_PROVIDER=msg91 in production');
@@ -409,6 +429,23 @@ export function env(): Env {
     return loadEnv();
   }
   return cachedEnv;
+}
+
+/**
+ * Fixed development OTP (`DEV_FIXED_OTP`, default `123456`) is in effect only
+ * with the development SMS provider (no MSG91 call is made) and either a
+ * non-production NODE_ENV or the explicit pre-launch production opt-in above.
+ * The OTP is still stored hashed in the database (`otp_verifications`) and
+ * verified/consumed like a real OTP — only delivery is stubbed.
+ */
+export function isDevFixedOtpEnabled(
+  config: Pick<Env, 'OTP_PROVIDER' | 'NODE_ENV' | 'DEV_FIXED_OTP' | 'ALLOW_DEV_FIXED_OTP_IN_PRODUCTION'> = env(),
+): boolean {
+  return (
+    config.OTP_PROVIDER === 'development' &&
+    Boolean(config.DEV_FIXED_OTP) &&
+    (config.NODE_ENV !== 'production' || config.ALLOW_DEV_FIXED_OTP_IN_PRODUCTION)
+  );
 }
 
 export function corsOrigins(): string[] {

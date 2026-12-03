@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadEnv } from '../../src/config/env';
+import { isDevFixedOtpEnabled, loadEnv } from '../../src/config/env';
 
 const base = {
   DATABASE_URL: 'postgresql://u:p@localhost:5432/flyt',
@@ -27,6 +27,27 @@ describe('production env guards', () => {
       OTP_PROVIDER: 'development',
       MAPS_PROVIDER: 'development',
     } as NodeJS.ProcessEnv);
+  });
+
+  it('enables the fixed dev OTP only for the development provider outside production, or with the opt-in', () => {
+    const cfg = {
+      OTP_PROVIDER: 'development' as const,
+      DEV_FIXED_OTP: '123456',
+      ALLOW_DEV_FIXED_OTP_IN_PRODUCTION: false,
+    };
+    expect(isDevFixedOtpEnabled({ ...cfg, NODE_ENV: 'development' })).toBe(true);
+    expect(isDevFixedOtpEnabled({ ...cfg, NODE_ENV: 'production' })).toBe(false);
+    expect(
+      isDevFixedOtpEnabled({ ...cfg, NODE_ENV: 'production', ALLOW_DEV_FIXED_OTP_IN_PRODUCTION: true }),
+    ).toBe(true);
+    expect(
+      isDevFixedOtpEnabled({
+        OTP_PROVIDER: 'msg91',
+        DEV_FIXED_OTP: '123456',
+        ALLOW_DEV_FIXED_OTP_IN_PRODUCTION: true,
+        NODE_ENV: 'production',
+      }),
+    ).toBe(false);
   });
 
   it('requires DATABASE_URL, REDIS_URL, and JWT secrets at all times', () => {
@@ -65,6 +86,36 @@ describe('production env guards', () => {
         GOOGLE_MAPS_SERVER_API_KEY: 'key',
       } as NodeJS.ProcessEnv),
     ).toThrow(/OTP_PROVIDER/);
+  });
+
+  it('allows development OTP provider in production only with the explicit fixed-OTP opt-in', () => {
+    const loaded = loadEnv({
+      ...base,
+      ...productionReady,
+      NODE_ENV: 'production',
+      OTP_PROVIDER: 'development',
+      ALLOW_DEV_FIXED_OTP_IN_PRODUCTION: 'true',
+      DEV_FIXED_OTP: '123456',
+      MAPS_PROVIDER: 'google',
+      GOOGLE_MAPS_SERVER_API_KEY: 'key',
+    } as NodeJS.ProcessEnv);
+    expect(loaded.ALLOW_DEV_FIXED_OTP_IN_PRODUCTION).toBe(true);
+    expect(loaded.DEV_FIXED_OTP).toBe('123456');
+  });
+
+  it('rejects the fixed-OTP opt-in when the provider is msg91', () => {
+    expect(() =>
+      loadEnv({
+        ...base,
+        ...productionReady,
+        NODE_ENV: 'production',
+        OTP_PROVIDER: 'msg91',
+        MSG91_AUTH_KEY: 'msg',
+        ALLOW_DEV_FIXED_OTP_IN_PRODUCTION: 'true',
+        MAPS_PROVIDER: 'google',
+        GOOGLE_MAPS_SERVER_API_KEY: 'key',
+      } as NodeJS.ProcessEnv),
+    ).toThrow(/ALLOW_DEV_FIXED_OTP_IN_PRODUCTION/);
   });
 
   it('rejects non-google Maps provider in production', () => {

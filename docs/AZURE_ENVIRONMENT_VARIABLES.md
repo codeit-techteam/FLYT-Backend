@@ -69,12 +69,13 @@ Federated credential subject (existing, do not change the identity):
 | `JWT_ACCESS_EXPIRES_IN` | Optional | API | No | App Settings | `15m` | Access token TTL. |
 | `JWT_REFRESH_EXPIRES_IN` | Optional | API | No | App Settings | `30d` | Refresh token TTL. |
 | `CORS_ORIGINS` | Required | Both | No | App Settings | `https://app.example,https://admin.example` | Comma-separated HTTPS origins. Production rejects `*` and localhost. Worker must set it because validation is shared. |
-| `OTP_PROVIDER` | Required | Both | No | App Settings | `msg91` | Production rejects `development`. |
+| `OTP_PROVIDER` | Required | Both | No | App Settings | `msg91` | Production rejects `development` unless `ALLOW_DEV_FIXED_OTP_IN_PRODUCTION=true` (temporary pre-launch mode). |
 | `OTP_EXPIRY_SECONDS` | Optional | API | No | App Settings | `300` | OTP lifetime. |
 | `OTP_RESEND_COOLDOWN_SECONDS` | Optional | API | No | App Settings | `60` | Resend cooldown. |
 | `OTP_MAX_ATTEMPTS` | Optional | API | No | App Settings | `5` | Verify attempts. |
 | `OTP_LENGTH` | Optional | API | No | App Settings | `6` | Digits, 4–8. |
-| `DEV_FIXED_OTP` | Do not set in production | API | Yes if set | Key Vault | Unset | Development-only fixed OTP. Ignored when provider is `msg91`. |
+| `DEV_FIXED_OTP` | Do not set in production (except temporary mode below) | API | Yes if set | Key Vault | Unset | Fixed OTP (`123456`). Ignored when provider is `msg91`. |
+| `ALLOW_DEV_FIXED_OTP_IN_PRODUCTION` | Temporary only | API | No | App Settings | `false` | Pre-launch while MSG91 is not onboarded: `true` + `OTP_PROVIDER=development` lets any phone sign in with `DEV_FIXED_OTP` (OTP still stored hashed in DB, no SMS sent). Set `false` + `OTP_PROVIDER=msg91` before public launch. |
 | `MSG91_AUTH_KEY` | Required | Both | Yes | Key Vault | MSG91 auth key | Required when `OTP_PROVIDER=msg91`. |
 | `MSG91_SENDER_ID` | Recommended | API | No | App Settings | Sender id | SMS sender. |
 | `MSG91_TEMPLATE_ID` | Recommended | API | No | App Settings | Template id | OTP template. |
