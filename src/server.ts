@@ -6,6 +6,7 @@ import { connectRedis, disconnectRedis } from './config/redis';
 import { createApp } from './app';
 import { initSocketGateway, getSocketGateway } from './config/socket';
 import { getStorageProvider } from './infrastructure/storage';
+import { ensureCoreRoles } from './modules/auth/core-roles';
 
 async function bootstrap(): Promise<void> {
   const config = loadEnv();
@@ -24,6 +25,10 @@ async function bootstrap(): Promise<void> {
   }
 
   await connectDatabase();
+  // Login depends on core role rows existing in the DB; a migrated-but-never-
+  // seeded production DB has none and OTP verify fails with "Role … is not
+  // configured". Upsert them (idempotent, no demo data) before serving.
+  await ensureCoreRoles();
   await connectRedis();
 
   const app = createApp();
