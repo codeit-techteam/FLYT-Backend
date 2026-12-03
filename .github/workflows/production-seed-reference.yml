@@ -1,0 +1,109 @@
+name: Production Seed Reference Data (Private Runner)
+
+# Seeds production reference data only (roles, permissions, ledger accounts,
+# vehicle/service categories, zones, heatmap config, rate-card pricing,
+# system configurations, disabled surge draft) via
+# scripts/seed-production-reference.ts. That script never creates users or
+# credentials — the full prisma/seed.ts must NOT run against production.
+#
+# Same safety model as production-database-migrate.yml: VNet self-hosted
+# runner only, main/release refs only, typed confirmation, production
+# environment approval.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type seed-production-reference to confirm'
+        required: true
+        type: string
+
+concurrency:
+  group: production-seed-reference
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: seed production reference data (private)
+    runs-on: [self-hosted, linux, x64, flyt-production, migration-runner]
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - name: Refuse untrusted refs / wrong event
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] || { echo "workflow_dispatch only"; exit 1; }
+          case "${GITHUB_REF}" in
+            refs/heads/main|refs/heads/release/*) ;;
+            *) echo "Refusing ref ${GITHUB_REF}: production seeds run only from main or release/*."; exit 1 ;;
+          esac
+          if [ "${CONFIRM}" != "seed-production-reference" ]; then
+            echo "Refusing to seed. Confirmation must be exactly seed-production-reference."
+            exit 1
+          fi
+          {
+            echo "### Production reference seed (private runner)"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Ref: \`${GITHUB_REF}\`"
+            echo "- Runner: \`${RUNNER_NAME}\`"
+            echo "- Started (UTC): $(date -u +%FT%TZ)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Checkout (approved commit only)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies (lockfile)
+        run: npm ci
+
+      - name: Private-network preflight (DNS must be private, TLS on)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          [ -n "${DATABASE_URL}" ] || { echo "DATABASE_URL production-environment secret is required"; exit 1; }
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          bash infra/azure/migration-runner/test-postgres-private-connectivity.sh
+
+      - name: Generate Prisma Client
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          npm run prisma:generate
+
+      - name: Seed reference data (no users)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          CONFIRM_PRODUCTION_REFERENCE_SEED: seed-production-reference
+        run: |
+          set -euo pipefail
+          export DIRECT_URL="${DIRECT_URL:-$DATABASE_URL}"
+          npx tsx scripts/seed-production-reference.ts
+
+      - name: Record outcome
+        if: always()
+        run: |
+          {
+            echo "- Outcome: \`${{ job.status }}\`"
+            echo "- Finished (UTC): $(date -u +%FT%TZ)"
+            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Production reference seed outcome: ${{ job.status }} (commit ${GITHUB_SHA})"

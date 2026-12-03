@@ -28,6 +28,7 @@
     "prisma:migrate:deploy": "prisma migrate deploy",
     "prisma:migrate:status": "prisma migrate status",
     "prisma:seed": "tsx prisma/seed.ts",
+    "seed:production-reference": "tsx scripts/seed-production-reference.ts",
     "prisma:studio": "prisma studio",
     "db:setup": "prisma migrate deploy && tsx scripts/enable-postgis.ts && tsx prisma/seed.ts",
     "postgis:enable": "tsx scripts/enable-postgis.ts",
