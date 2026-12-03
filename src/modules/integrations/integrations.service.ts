@@ -4,6 +4,7 @@ import { checkRedisHealth } from '../../config/redis';
 import { env, googleMapsServerApiKey } from '../../config/env';
 import { getSocketGateway } from '../../config/socket';
 import { checkQueueHealth } from '../../infrastructure/queues/health';
+import { getStorageProvider } from '../../infrastructure/storage';
 
 export type IntegrationStatus =
   | 'connected'
@@ -103,6 +104,31 @@ async function probeGoogleMaps(): Promise<Probe> {
   }
 }
 
+/**
+ * Live Azure Blob probe (Azure track: Storage). Read-only container
+ * `getProperties` via Managed Identity — same check as `GET /health`,
+ * bounded so a bad endpoint can never hang the integrations page.
+ * Error detail is class/code only (no secrets), mirroring /health.
+ */
+async function probeStorage(): Promise<Probe> {
+  try {
+    const result = await Promise.race([
+      getStorageProvider().checkHealth(),
+      new Promise<{ ok: boolean; error?: string }>((resolve) =>
+        setTimeout(() => resolve({ ok: false, error: 'HealthCheckTimeout:3000ms' }), 3000),
+      ),
+    ]);
+    return result.ok
+      ? { status: 'connected', message: 'Azure Blob Storage reachable (container probe succeeded)' }
+      : {
+          status: 'disconnected',
+          message: `Azure Blob Storage unreachable${result.error ? ` (${result.error})` : ''}`,
+        };
+  } catch {
+    return { status: 'unavailable', message: 'Azure Blob Storage health probe failed' };
+  }
+}
+
 async function probeSmtp(): Promise<Probe> {
   const transporter = nodemailer.createTransport(env().SMTP_URL);
   try {
@@ -168,12 +194,18 @@ export async function getIntegrationHealth() {
       Boolean(e.FIREBASE_PROJECT_ID && e.FIREBASE_CLIENT_EMAIL && e.FIREBASE_PRIVATE_KEY),
     label: 'Push / FCM',
   });
-  const storage = configOnlyStatus({
+  const storageCfg = configOnlyStatus({
     mode: e.STORAGE_PROVIDER,
     developmentMode: 'development',
     hasCredentials: Boolean(e.AZURE_STORAGE_ACCOUNT_NAME || e.AZURE_STORAGE_CONNECTION_STRING),
     label: 'Storage / Azure Blob',
   });
+  // Azure Blob gets a LIVE probe (not just config inspection) so the Admin
+  // Azure track can tell a real storage outage from a missing setting.
+  const storageProbe =
+    e.STORAGE_PROVIDER === 'azure' && storageCfg.configured
+      ? await cached('storage', probeStorage)
+      : null;
   const voice = configOnlyStatus({
     mode: e.VOICE_PROVIDER,
     developmentMode: 'development',
@@ -290,7 +322,15 @@ export async function getIntegrationHealth() {
     item({ key: 'sms', name: 'SMS / OTP (MSG91)', category: 'third_party', provider: e.OTP_PROVIDER, ...sms }),
     item({ key: 'payments', name: 'Payments (Razorpay)', category: 'third_party', provider: e.PAYMENT_PROVIDER, ...pay }),
     item({ key: 'push', name: 'Push notifications (FCM)', category: 'third_party', provider: e.PUSH_PROVIDER, ...push }),
-    item({ key: 'storage', name: 'Storage (Azure Blob)', category: 'third_party', provider: e.STORAGE_PROVIDER, ...storage }),
+    item({
+      key: 'storage',
+      name: 'Storage (Azure Blob)',
+      category: 'third_party',
+      provider: e.STORAGE_PROVIDER,
+      ...(storageProbe
+        ? { ...storageProbe, liveChecked: true, configured: true }
+        : { status: storageCfg.status, message: storageCfg.message, configured: storageCfg.configured }),
+    }),
     item({ key: 'voice', name: 'Voice (Exotel)', category: 'third_party', provider: e.VOICE_PROVIDER, ...voice }),
     emailItem,
   ];

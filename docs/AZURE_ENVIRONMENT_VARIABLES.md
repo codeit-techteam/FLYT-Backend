@@ -96,13 +96,9 @@ Federated credential subject (existing, do not change the identity):
 | `SMTP_URL` | Required if smtp | API | Yes | Key Vault | `smtps://USER:PASSWORD@HOST:465` | Nodemailer URL. |
 | `EMAIL_FROM` | Optional | API | No | App Settings | `FLYT <no-reply@domain>` | From header. |
 | `ADMIN_APP_URL` | Required | Both | No | App Settings | `https://<admin-host>` | Invite links. Production rejects `http` and localhost. |
-| `STORAGE_PROVIDER` | Optional | API | No | App Settings | `development` or `r2` | Use `r2` in production. App Service disk is not durable shared storage. |
-| `R2_ACCOUNT_ID` | Required if r2 | API | No | App Settings | Account id | Cloudflare account. |
-| `R2_ACCESS_KEY_ID` | Required if r2 | API | Yes | Key Vault | Access key id | R2 S3 access key. |
-| `R2_SECRET_ACCESS_KEY` | Required if r2 | API | Yes | Key Vault | Secret | R2 secret. |
-| `R2_BUCKET_NAME` | Optional | API | No | App Settings | `flyt-private` | Bucket name. |
-| `R2_ENDPOINT` | Required if r2 | API | No | App Settings | `https://<account>.r2.cloudflarestorage.com` | S3 endpoint. |
-| `R2_PUBLIC_BASE_URL` | Optional | API | No | App Settings | `https://...` | Public object base, if used. |
+| `STORAGE_PROVIDER` | Required in production | API | No | App Settings | `azure` | Production requires `azure` (Azure Blob, `flytproductionstorage`); startup rejects local/R2 storage in production. See `docs/AZURE_BLOB_STORAGE.md`. |
+| `AZURE_STORAGE_ACCOUNT_NAME` | Required in production | API | No | App Settings | `flytproductionstorage` | Authenticate with Managed Identity (Storage Blob Data Contributor); never set `AZURE_STORAGE_CONNECTION_STRING` in production. |
+| `R2_*` | Legacy only | API | Yes | Key Vault | — | Deprecated Cloudflare R2 variables, retained only so old deployments fail loudly. Do not configure for new deploys. |
 | `VOICE_PROVIDER` | Optional | API | No | App Settings | `development` or `exotel` | `exotel` places live assistance calls. |
 | `VOICE_DEV_AUTO_CONNECT` | Must be unset or `false` | API | No | App Settings | Unset | Read outside the schema. Production startup fails when it is `true`. |
 | `EXOTEL_SID` | Required if exotel | API | Yes | Key Vault | Account SID | Required when `VOICE_PROVIDER=exotel`. |

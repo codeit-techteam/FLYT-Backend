@@ -308,10 +308,15 @@ export class AuthService {
           ? 'pilot'
           : 'admin';
 
-    const role = await prisma.role.findUnique({ where: { name: roleName } });
-    if (!role) {
-      throw new AppError(`Role ${roleName} is not configured`, 500, 'INTERNAL_ERROR');
-    }
+    // Identity roles are reference data (seeded by
+    // scripts/seed-production-reference.ts), but a missing row must never
+    // hard-500 first-time login on a freshly migrated database — create the
+    // role on demand. Admin RBAC roles/permissions still require the seed.
+    const role = await prisma.role.upsert({
+      where: { name: roleName },
+      create: { name: roleName, description: `${roleName} role` },
+      update: {},
+    });
 
     const user = await prisma.$transaction(async (tx) => {
       const created = await tx.user.create({
