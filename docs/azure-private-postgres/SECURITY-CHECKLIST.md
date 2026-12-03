@@ -17,21 +17,46 @@
 - [x] Least privilege: migration workflow has `contents: read` only, no Azure login; IaC deploys Incremental-only via a human-run script
 - [ ] Credential rotation after past exposure (Postgres/Redis/JWT) — still required per AZURE_PRODUCTION_DEPLOYMENT.md §12; independent of this change
 
+## Public-repository runner risk (audited 2026-12-03)
+
+`codeit-techteam/FLYT-Backend` is **PUBLIC** (`visibility: public`, verified
+via API; GitHub's own "Add runner" page warns against self-hosted runners on
+public repos). Controls that keep this safe today, and their limits:
+
+- Only `ci.yml` triggers on `pull_request`/`push`, and it runs on
+  `ubuntu-latest` — fork PR code can never reach the self-hosted runner.
+- Every production-capable workflow (`production-database-migrate.yml`,
+  `runner-self-test.yml`, deploy workflows) is `workflow_dispatch`-only
+  (write-access humans), and the migration workflow additionally requires
+  the `production` environment and `main`/`release/*` refs.
+- Residual risks: (a) anyone with write access can dispatch to a runner that
+  sits inside the production VNet — treat write access as production access;
+  (b) a future edit adding a PR trigger with the runner labels would be
+  catastrophic — protect `production-database-migrate.yml` with CODEOWNERS /
+  rulesets; (c) Actions permissions and fork-PR approval policies could not
+  be read with the workstation login (API 403), so an admin must confirm:
+  Settings → Actions → General → "Fork pull request workflows" = require
+  approval for all forks, and workflow permissions = read-only.
+- **Recommendation: make the repository private.** It holds production
+  deployment workflows, OIDC federation subjects, and infra docs; nothing in
+  it needs public visibility. If it must stay public, move production
+  workflows/runner to a private repo and keep this boundary documented.
+
 ## §12 Test matrix — honest status (2026-12-02)
 
 | # | Test | Status |
 |---|---|---|
-| 1 | Runner online in GitHub | **BLOCKED** — VM deployed + runner binary installed 2026-12-02, but registration needs a repo-admin GitHub token (workstation `gh` logins: 403) |
-| 2 | Runner receives an approved workflow | BLOCKED — needs 1 |
+| 1 | Runner online in GitHub | **BLOCKED** — re-verified 2026-12-03 06:08 UTC: no `.runner`/`.credentials`, 0 systemd units; GitHub UI confirms "no runners configured". Secure encrypted token delivery is prepared (one-time VM key); a repo admin must return ciphertext (MIGRATION-RUNBOOK Gate 2) |
+| 2 | Runner receives an approved workflow | BLOCKED — needs 1. Harmless proof workflow created: `runner-self-test.yml` (dispatch-only, no environment/secrets, DNS/TCP only) |
 | 3 | Runner resolves private PostgreSQL DNS | TESTED ✔ 2026-12-02: negative before Gate 3 (public `74.225.187.228`, exit 1), private `10.0.1.101` after Gate 3 |
-| 4 | Runner connects over TLS | PARTIAL 2026-12-02: private TCP 5432 ✔ and PG responds via PE (dummy-user FATAL); full TLS+auth proof BLOCKED until runner registration supplies the real secret |
+| 4 | Runner connects over TLS | PARTIAL 2026-12-02 12:08 UTC (`verify-gate4.sh`): DNS_PRIVATE PASS, TCP_5432 PASS, real TLS+auth NOT tested (dummy credential by design; real secret only via GitHub after Gate 2) → Gate 4 Runner FAILED (incomplete) |
 | 5 | Runner authenticates | BLOCKED — needs runner registration / GitHub production secret on the VM |
 | 6 | Prisma validates schema | TESTED locally 2026-12-02 (`prisma validate` ✔, `typecheck` ✔, 48 files/280 unit tests ✔); on runner: BLOCKED |
 | 7 | `migrate deploy` in a safe (non-prod) env | NOT RUN by this change — rehearse against a PITR copy at Gate 5 prep; never "test" on live prod |
 | 8 | Production workflow approval works | REQUIRES MANUAL CONFIGURATION — enable required reviewers, then dry-run the dispatch UI (workflow refuses without `migrate-production`) |
 | 9 | Concurrent migrations prevented | IMPLEMENTED — shared `production-database-migrate` concurrency group across both migrate workflows, `cancel-in-progress: false` |
-| 10 | Runner restarts successfully | PARTIAL: VM + systemd drop-in in place; service restart test BLOCKED until registration (no service exists yet) |
-| 11 | API + Worker private connectivity | PARTIAL: PE/DNS live, api `/health` database:true; per-app private DNS/auth proof (Kudu + pool restart) still required at Gate 4 |
+| 10 | Runner restarts successfully | BLOCKED — unit is created+enabled by `register-runner.sh` at registration; reboot test is a scheduled post-registration check (VM reboot was NOT performed) |
+| 11 | API + Worker private connectivity | PARTIAL 2026-12-02: api in-container DNS `10.0.1.101` + TCP ✔ (12:15 UTC via Azure-tunneled SSH), in-host Prisma TLS query timed out → API FAILED (incomplete); worker tunnel `403 Ip Forbidden`, no in-host test → Worker FAILED. Restarts NOT approved/performed |
 | 12 | Public access disabled without downtime | BLOCKED — last step by design (DISABLE-PUBLIC-ACCESS-RUNBOOK) |
 
 "TESTED" is used only where a command actually ran in this change (local

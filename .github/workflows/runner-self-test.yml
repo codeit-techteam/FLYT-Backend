@@ -1,0 +1,64 @@
+name: Runner Self-Test (Private)
+
+# Harmless Gate 2 proof for flyt-migration-runner. Deliberately:
+# - workflow_dispatch ONLY (write-access humans; never pull_request/forks —
+#   this repository is public and self-hosted runners must never run PR code);
+# - NO environment, NO secrets, NO database credentials, NO migration command;
+# - proves only: right runner, Node present, private PostgreSQL DNS + TCP,
+#   disk space. It cannot deploy or migrate anything.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: runner-self-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: runner identity + private DNS (no DB auth)
+    runs-on: [self-hosted, linux, x64, flyt-production, migration-runner]
+    timeout-minutes: 10
+    steps:
+      - name: Runner identity
+        run: |
+          set -euo pipefail
+          echo "Runner: ${RUNNER_NAME}"
+          echo "Host: $(hostname)"
+          echo "Time (UTC): $(date -u +%FT%TZ)"
+          echo "Commit: ${GITHUB_SHA} on ${GITHUB_REF}"
+          whoami
+          node --version
+          npm --version
+          psql --version
+
+      - name: Private PostgreSQL DNS must resolve to 10.0.1.101 (no auth)
+        run: |
+          set -euo pipefail
+          RESOLVED="$(getent hosts flyt-prod-postgres.postgres.database.azure.com | awk '{print $1}' | head -1)"
+          echo "flyt-prod-postgres resolves to: ${RESOLVED}"
+          if [ "${RESOLVED}" != "10.0.1.101" ]; then
+            echo "FAIL: expected private endpoint IP 10.0.1.101 (a public IP means private DNS is broken)."
+            exit 1
+          fi
+
+      - name: TCP 5432 to the private endpoint (no credentials)
+        run: |
+          set -euo pipefail
+          timeout 5 bash -c 'cat < /dev/null > /dev/tcp/flyt-prod-postgres.postgres.database.azure.com/5432'
+          echo "TCP 5432 open via private path"
+
+      - name: Disk headroom for npm ci
+        run: df -h / /opt 2>/dev/null || df -h /
+
+      - name: Summary
+        run: |
+          {
+            echo "### Runner self-test PASS"
+            echo "- Runner: \`${RUNNER_NAME}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Private PG DNS: 10.0.1.101, TCP 5432 open (no DB login attempted)"
+          } >> "${GITHUB_STEP_SUMMARY}"

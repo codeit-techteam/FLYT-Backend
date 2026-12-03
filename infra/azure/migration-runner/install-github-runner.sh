@@ -81,43 +81,32 @@ fi
 if [ "${RUNNER_SKIP_REGISTRATION:-false}" = "true" ]; then
   cat <<EOF
 Prerequisites installed: $(node -v), npm $(npm -v), $(psql --version), runner binary v${RUNNER_VERSION} (unregistered).
-No service was created and nothing appears in GitHub. Re-run WITHOUT RUNNER_SKIP_REGISTRATION
-and with a short-lived RUNNER_TOKEN once a repo admin can mint one.
+No service was created and nothing appears in GitHub. Next step is
+register-runner.sh (NOT a re-run of this installer) once a repo admin can
+supply a short-lived registration token securely.
 EOF
   exit 0
 fi
 
-EPHEMERAL_FLAG=""
-[ "${RUNNER_EPHEMERAL:-false}" = "true" ] && EPHEMERAL_FLAG="--ephemeral"
-
-cd "$RUNNER_HOME"
-# Token is expanded from env by root, passed to config, then unset. Config
-# stores a runner credential (not this token) under .credentials (0600 dir).
-sudo -u "$RUNNER_USER" ./config.sh --unattended --replace \
-  --url "$REPO_URL" --token "$RUNNER_TOKEN" \
-  --name "$RUNNER_NAME" --labels "$RUNNER_LABELS" --work _work $EPHEMERAL_FLAG
-unset RUNNER_TOKEN
-
-./svc.sh install "$RUNNER_USER"
-# svc.sh generates actions.runner.*.service; force restart-on-failure.
-SVC="$(systemctl list-unit-files 'actions.runner.*' --no-legend | awk '{print $1}' | head -1)"
-[ -n "$SVC" ] || { echo "Runner systemd service not found after svc.sh install"; exit 1; }
-mkdir -p "/etc/systemd/system/${SVC}.d"
-cat > "/etc/systemd/system/${SVC}.d/flyt-hardening.conf" <<'EOF'
-[Service]
-Restart=always
-RestartSec=10
-# Runner jobs need network + npm caches; do not over-sandbox (breaks npm ci).
-NoNewPrivileges=true
-PrivateTmp=true
+# Registration is delegated to the idempotent register-runner.sh (same
+# directory in git). It is the ONLY supported registration path: it refuses
+# to re-download, skips already-registered runners, recovers partial state,
+# and installs the systemd unit even though this install has no svc.sh
+# (verified on flyt-migration-runner). Deliver both scripts to the VM.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -x "$SCRIPT_DIR/register-runner.sh" ]; then
+  RUNNER_TOKEN="${RUNNER_TOKEN:-}" REPO_URL="$REPO_URL" RUNNER_NAME="$RUNNER_NAME" \
+    RUNNER_LABELS="$RUNNER_LABELS" RUNNER_USER="$RUNNER_USER" RUNNER_HOME="$RUNNER_HOME" \
+    RUNNER_EPHEMERAL="${RUNNER_EPHEMERAL:-false}" \
+    bash "$SCRIPT_DIR/register-runner.sh"
+else
+  cat <<'EOF'
+Prerequisites + runner binary are installed, but register-runner.sh was not
+delivered alongside this script, so registration was NOT attempted.
+Deliver infra/azure/migration-runner/register-runner.sh to the VM and run it
+as root (it prompts hidden for the token, or accepts RUNNER_TOKEN from the
+session environment). Do not improvise a svc.sh-based install: this runner
+package has no svc.sh, and register-runner.sh installs the systemd unit.
 EOF
-systemctl daemon-reload
-./svc.sh start
-./svc.sh status || true
-
-cat <<EOF
-Runner '${RUNNER_NAME}' installed as ${RUNNER_USER} with labels: self-hosted,linux,x64,${RUNNER_LABELS}
-Verify in GitHub: repo Settings > Actions > Runners (must show Idle, never run a test production migration).
-Cleanup duty (persistent runner): patch monthly, and after any suspicious job run
-  sudo -u ${RUNNER_USER} rm -rf ${RUNNER_HOME}/_work/*  and re-register if compromise is suspected.
-EOF
+  exit 1
+fi

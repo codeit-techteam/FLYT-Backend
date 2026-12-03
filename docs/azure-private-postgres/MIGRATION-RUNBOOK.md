@@ -41,29 +41,68 @@ PARAMETERS_FILE=/secure/path/runner.parameters.json infra/azure/migration-runner
 Management check (no SSH exposure):
 `az vm run-command invoke -g rg-flyt-production -n flyt-migration-runner --command-id RunShellScript --scripts "id; ip -brief addr; resolvectl status | head"`
 
-## Gate 2 — Register the runner
+## Gate 2 — Register the runner (BLOCKED pending admin ciphertext, 2026-12-03)
 
-Requires a **repo-admin** GitHub account (registration tokens need admin;
-the audit workstations' `gh` logins have only pull/push and get HTTP 403).
-A repo admin mints the token (≤1h) and, without pasting it into chat/tickets,
-runs the install script on the VM (Run Command executes `sh`, hence the
-base64 + `bash` delivery used for the prerequisite install):
+Fresh audit 2026-12-03 06:08 UTC: VM has runner binary **2.338.2**,
+`config.sh`/`run.sh`, non-root `actions-runner` (uid 1001), Node v22.23.5,
+psql 16.15 — but **no `.runner`, no `.credentials`, 0 systemd units**, and
+GitHub Settings → Actions → Runners shows *"There are no runners configured"*.
+Registration is therefore NOT complete. Do not dispatch any self-hosted
+workflow (it would queue forever) and never register with a token taken
+from a screenshot — tokens expire in 1 hour; the token visible in the
+2026-12-02 screenshots is dead.
 
-```bash
-TOKEN="$(gh api -X POST repos/codeit-techteam/FLYT-Backend/actions/runners/registration-token --jq .token)"
-B64="$(base64 -i infra/azure/migration-runner/install-github-runner.sh)"
-az vm run-command invoke -g rg-flyt-production -n flyt-migration-runner --command-id RunShellScript \
-  --scripts "echo $B64 | base64 -d > /tmp/install.sh && RUNNER_TOKEN=$TOKEN bash /tmp/install.sh"
-unset TOKEN
-```
+### Registration script (implemented, idempotent)
 
-Registration tokens are single-purpose and expire within the hour; anyone
-with VM Run Command rights could see the invocation, so mint it immediately
-before use and treat the window as sensitive.
+`infra/azure/migration-runner/register-runner.sh` — uses the existing
+`/opt/actions-runner` only (never downloads), validates the repo URL, runs
+as `actions-runner`, skips registration when already registered (service
+re-verified, no token used), quarantines incomplete local state to
+`/var/backups/flyt-runner-registration/<ts>`, installs/enables/starts the
+systemd unit (this install has **no `svc.sh`**, so the script writes the
+equivalent unit `actions.runner.codeit-techteam-FLYT-Backend.flyt-migration-runner`),
+and forces `set +x`, unsets the token, and refuses plaintext tokens in argv.
 
-Verify in GitHub UI: runner `flyt-migration-runner`, labels
-`self-hosted, linux, x64, flyt-production, migration-runner`, status Idle.
-(API listing returned 403 for the audit login — UI verification is required.)
+### Secure token delivery (exact administrator action)
+
+Plaintext tokens must never cross chat, screenshots, shell history, files,
+or Azure Run Command arguments (Run Command scripts are stored/logged).
+Use the one-time encrypted delivery built into the script:
+
+1. (Done 2026-12-03) On the VM: `register-runner.sh --prepare-token-key`
+   generated a one-time RSA keypair; private key stays root-only on the VM.
+   The public key is saved on the operator Mac at
+   `~/.azure/flyt/runner-reg-pub.pem` (public keys are safe to share).
+2. A **repo admin** opens
+   github.com/codeit-techteam/FLYT-Backend/settings/actions/runners/new
+   (Linux, x64) and copies the fresh `--token` value into a local shell
+   variable WITHOUT printing it, e.g. on the operator Mac:
+   ```bash
+   read -s -r -p "Fresh registration token (hidden): " TOKEN; echo
+   printf '%s' "$TOKEN" | openssl pkeyutl -encrypt -pubin \
+     -inkey ~/.azure/flyt/runner-reg-pub.pem \
+     -pkeyopt rsa_padding_mode:oaep | base64 > /tmp/runner-token.b64
+   unset TOKEN
+   ```
+   The token expires within the hour — do steps 2–4 in one sitting, and do
+   not screenshot the page (the Configure box prints the token).
+3. Send ONLY the base64 ciphertext (`/tmp/runner-token.b64`) back. Ciphertext
+   is safe to paste into chat/Run Command. Then delete the local file.
+4. Operator runs on the VM via Run Command:
+   `RUNNER_TOKEN_ENCRYPTED_B64=<ciphertext> bash /root/register-runner.sh`
+   (script delivered like the other infra scripts; it decrypts in memory,
+   shreds the one-time key, registers, starts the service, and prints
+   `REGISTER:OK` without the token).
+5. Verify: GitHub UI shows `flyt-migration-runner` **Idle** with labels
+   `self-hosted, linux, x64, flyt-production, migration-runner`;
+   `systemctl is-active actions.runner.codeit-techteam-FLYT-Backend.flyt-migration-runner`.
+6. Only then: push a harmless **Runner Self-Test (Private)** dispatch
+   (`.github/workflows/runner-self-test.yml`) to prove targeting — no
+   environment, no secrets, no migration. A VM reboot test is a separate
+   scheduled check after that (unit is enabled).
+
+If step 2 cannot be done by an admin, Gate 2 stays BLOCKED. There is no
+tokenless or permission-bypassing registration path.
 
 ## Gate 3 — Private endpoint — ✅ DONE 2026-12-02 (user-approved)
 
