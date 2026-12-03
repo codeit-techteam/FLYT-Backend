@@ -17,6 +17,7 @@ import {
   toFiniteCoord,
 } from './ride-city-filter';
 import { buildLiveOperationsByZone } from './live-operations-by-zone';
+import { resolveStoredMediaUrl } from '../storage/media-url';
 import {
   analyticsBundleService,
   getCitySnapshotEnrichment,
@@ -1543,6 +1544,10 @@ export class AdminService {
 
     return {
       ...customer,
+      // `avatarUrl` is a storage key in the DB — resolve it to a short-lived
+      // authorized URL (same pattern as the customer-facing getMe) so Admin
+      // can render the profile photo. Null keeps the initials fallback.
+      avatarUrl: await resolveStoredMediaUrl(customer.avatarUrl),
       stats: {
         byStatus: Object.fromEntries(rideStats.map((r) => [r.status, r._count._all])),
         totalRides: rideStats.reduce((n, r) => n + r._count._all, 0),
